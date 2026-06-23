@@ -86,7 +86,7 @@ async def start_command(client: Client, message: Message):
                 # they likely used a bypass bot to extract the link without opening the shortener.
                 token_issued_at = verify_status.get('token_issued_at', 0)
                 elapsed = time.time() - token_issued_at if token_issued_at else 999
-                if elapsed < 60:
+                if elapsed < 120:
                     return await message.reply(
                         "⚠️ <b>Bypass Detected</b>\n\n"
                         "Don't be oversmart and attempt to bypass links for paid content.😎\n\n"
