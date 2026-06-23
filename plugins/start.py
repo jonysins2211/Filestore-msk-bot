@@ -86,7 +86,7 @@ async def start_command(client: Client, message: Message):
                 # they likely used a bypass bot to extract the link without opening the shortener.
                 token_issued_at = verify_status.get('token_issued_at', 0)
                 elapsed = time.time() - token_issued_at if token_issued_at else 999
-                if elapsed < 60:
+                if elapsed < 150:
                     # Burn the token immediately — retrying the same link won't work
                     await db.update_verify_status(id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=0)
                     return await message.reply(
