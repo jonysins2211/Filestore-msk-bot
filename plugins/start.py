@@ -81,6 +81,20 @@ async def start_command(client: Client, message: Message):
                 if verify_status['verify_token'] != token:
                     return await message.reply("⚠️ 𝖨𝗇𝗏𝖺𝗅𝗂𝖽 𝗍𝗈𝗄𝖾𝗇. 𝖯𝗅𝖾𝖺𝗌𝖾 /start 𝖺𝗀𝖺𝗂𝗇.")
 
+                # ── SAVAGE BYPASS PROTECTION ──
+                # If user clicks the verify link in under 60 seconds from token issuance,
+                # they likely used a bypass bot to extract the link without opening the shortener.
+                token_issued_at = verify_status.get('token_issued_at', 0)
+                elapsed = time.time() - token_issued_at if token_issued_at else 999
+                if elapsed < 60:
+                    return await message.reply(
+                        "⚠️ <b>Bypass Detected</b>\n\n"
+                        "Don't be oversmart and attempt to bypass links for paid content.😎\n\n"
+                        "Repeated violations may permanently block your access. 🚫\n\n"
+                        "Please Solve shortner Link Properly &amp; Support Us 🙏",
+                        parse_mode=ParseMode.HTML
+                    )
+
                 await db.update_verify_status(id, is_verified=True, verified_time=time.time())
                 current = await db.get_verify_count(id)
                 await db.set_verify_count(id, current + 1)
@@ -90,7 +104,7 @@ async def start_command(client: Client, message: Message):
 
             if not verify_status['is_verified'] and not is_premium:
                 token = ''.join(random.choices(rohit.ascii_letters + rohit.digits, k=10))
-                await db.update_verify_status(id, verify_token=token, link="")
+                await db.update_verify_status(id, verify_token=token, link="", token_issued_at=time.time())
                 short_link = await get_shortlink(SHORTLINK_URL, SHORTLINK_API, f'https://t.me/{client.username}?start=verify_{token}')
                 # Mask the shortener link — hides real URL behind BASE_URL/r/{hash_id}
                 link = await create_masked_link(short_link)
