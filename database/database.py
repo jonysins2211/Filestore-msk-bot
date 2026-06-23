@@ -18,7 +18,8 @@ default_verify = {
     'is_verified': False,
     'verified_time': 0,
     'verify_token': "",
-    'link': ""
+    'link': "",
+    'token_issued_at': 0
 }
 
 def new_user(id):
@@ -28,7 +29,8 @@ def new_user(id):
             'is_verified': False,
             'verified_time': "",
             'verify_token': "",
-            'link': ""
+            'link': "",
+            'token_issued_at': 0
         }
     }
 
@@ -230,12 +232,14 @@ class Rohit:
         verify = await self.db_verify_status(user_id)
         return verify
 
-    async def update_verify_status(self, user_id, verify_token="", is_verified=False, verified_time=0, link=""):
+    async def update_verify_status(self, user_id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=None):
         current = await self.db_verify_status(user_id)
         current['verify_token'] = verify_token
         current['is_verified'] = is_verified
         current['verified_time'] = verified_time
         current['link'] = link
+        if token_issued_at is not None:
+            current['token_issued_at'] = token_issued_at
         await self.db_update_verify_status(user_id, current)
 
     # Set verify count (overwrite with new value)
@@ -321,3 +325,4 @@ class Rohit:
 
 
 db = Rohit(DB_URI, DB_NAME)
+
