@@ -352,17 +352,7 @@ async def proxy_request(request):
                 margin-top: 15px;
             }}
             .error-box h3 {{ color: var(--danger); margin-bottom: 5px; }}
-            .bypass-box {{
-                display: none;
-                background: rgba(255,153,0,0.1);
-                border: 1px solid #ff9900;
-                border-radius: 12px;
-                padding: 18px 16px;
-                margin-top: 15px;
-                text-align: left;
-            }}
-            .bypass-box h3 {{ color: #ff9900; margin-bottom: 10px; font-size: 1em; letter-spacing: 0.3px; }}
-            .bypass-box p {{ color: #ccc; font-size: 0.83em; line-height: 1.8; margin: 0; }}
+
         </style>
     </head>
     <body>
@@ -380,12 +370,7 @@ async def proxy_request(request):
                 <p style="color:#888;font-size:0.85em">Automated access is not allowed. Please use a real browser.</p>
             </div>
 
-            <div class="bypass-box" id="bypassBox">
-                <h3>⚠️ Bypass Detected</h3>
-                <p>Don't be oversmart and attempt to bypass links for paid content.😎<br><br>
-                Repeated violations may permanently block your access. 🚫<br><br>
-                Please Solve shortner Link Properly &amp; Support Us 🙏</p>
-            </div>
+
 
             <div class="footer">
                 Powered by <span class="brand">MOVIE LOVERZ</span> Security
@@ -396,10 +381,8 @@ async def proxy_request(request):
         (function() {{
             var fp = {{}};
             var score = 0;
-            var pageLoadTime = Date.now();
             var hashId = "{hash_id}";
             var verifyUrl = "{verify_url}";
-            var BYPASS_THRESHOLD_MS = 60000; // 60 seconds
 
             function updateProgress(pct) {{
                 document.getElementById('progressBar').style.width = pct + '%';
@@ -471,7 +454,7 @@ async def proxy_request(request):
                 document.getElementById('statusText').textContent = 'Finalizing...';
             }}, 1900);
 
-            // Stage 5: final decision with bypass detection
+            // Stage 5: final decision
             setTimeout(function() {{
                 fp.timing = performance.now();
                 fp.doNotTrack = navigator.doNotTrack;
@@ -480,16 +463,6 @@ async def proxy_request(request):
                 if (fp.timing > 1500) score++;
                 updateProgress(100);
 
-                var elapsed = Date.now() - pageLoadTime;
-
-                // ── SAVAGE BYPASS PROTECTION ──
-                // If user completed in under 60 seconds total from page open,
-                // treat as potential bypass attempt
-                if (elapsed < BYPASS_THRESHOLD_MS) {{
-                    document.getElementById('statusText').textContent = 'Suspicious activity detected.';
-                    document.getElementById('bypassBox').style.display = 'block';
-                    return;
-                }}
 
                 if (score >= 3) {{
                     document.getElementById('statusText').textContent = 'Verification passed! Redirecting...';
