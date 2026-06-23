@@ -341,21 +341,6 @@ async def proxy_request(request):
                 border-radius: 3px;
                 transition: width 0.3s ease;
             }}
-            .checks {{
-                text-align: left;
-                margin: 15px 0;
-                font-size: 0.85em;
-            }}
-            .check-item {{
-                display: flex;
-                align-items: center;
-                padding: 6px 0;
-                color: var(--subtext);
-                transition: color 0.3s;
-            }}
-            .check-item.pass {{ color: var(--primary); }}
-            .check-item.fail {{ color: var(--danger); }}
-            .check-icon {{ width: 20px; margin-right: 8px; text-align: center; }}
             .footer {{ margin-top: 20px; font-size: 0.75em; color: #555; }}
             .brand {{ color: var(--primary); font-weight: bold; }}
             .error-box {{
@@ -367,6 +352,17 @@ async def proxy_request(request):
                 margin-top: 15px;
             }}
             .error-box h3 {{ color: var(--danger); margin-bottom: 5px; }}
+            .bypass-box {{
+                display: none;
+                background: rgba(255,153,0,0.1);
+                border: 1px solid #ff9900;
+                border-radius: 12px;
+                padding: 18px 16px;
+                margin-top: 15px;
+                text-align: left;
+            }}
+            .bypass-box h3 {{ color: #ff9900; margin-bottom: 10px; font-size: 1em; letter-spacing: 0.3px; }}
+            .bypass-box p {{ color: #ccc; font-size: 0.83em; line-height: 1.8; margin: 0; }}
         </style>
     </head>
     <body>
@@ -379,32 +375,16 @@ async def proxy_request(request):
                 <div class="progress-fill" id="progressBar"></div>
             </div>
 
-            <div class="checks">
-                <div class="check-item" id="check1">
-                    <span class="check-icon">⏳</span>
-                    <span>Browser Environment</span>
-                </div>
-                <div class="check-item" id="check2">
-                    <span class="check-icon">⏳</span>
-                    <span>WebDriver Detection</span>
-                </div>
-                <div class="check-item" id="check3">
-                    <span class="check-icon">⏳</span>
-                    <span>Canvas Fingerprint</span>
-                </div>
-                <div class="check-item" id="check4">
-                    <span class="check-icon">⏳</span>
-                    <span>Device Certificate</span>
-                </div>
-                <div class="check-item" id="check5">
-                    <span class="check-icon">⏳</span>
-                    <span>Human Interaction</span>
-                </div>
-            </div>
-
             <div class="error-box" id="errorBox">
                 <h3>⚠️ Bot Detected</h3>
                 <p style="color:#888;font-size:0.85em">Automated access is not allowed. Please use a real browser.</p>
+            </div>
+
+            <div class="bypass-box" id="bypassBox">
+                <h3>⚠️ Bypass Detected</h3>
+                <p>Don't be oversmart and attempt to bypass links for paid content.😎<br><br>
+                Repeated violations may permanently block your access. 🚫<br><br>
+                Please Solve shortner Link Properly &amp; Support Us 🙏</p>
             </div>
 
             <div class="footer">
@@ -416,47 +396,40 @@ async def proxy_request(request):
         (function() {{
             var fp = {{}};
             var score = 0;
-            var maxScore = 5;
+            var pageLoadTime = Date.now();
             var hashId = "{hash_id}";
             var verifyUrl = "{verify_url}";
+            var BYPASS_THRESHOLD_MS = 60000; // 60 seconds
 
-            function setCheck(id, pass) {{
-                var el = document.getElementById(id);
-                el.classList.add(pass ? 'pass' : 'fail');
-                el.querySelector('.check-icon').textContent = pass ? '✅' : '❌';
-                if (pass) score++;
-                updateProgress();
-            }}
-
-            function updateProgress() {{
-                var pct = Math.round((score / maxScore) * 100);
+            function updateProgress(pct) {{
                 document.getElementById('progressBar').style.width = pct + '%';
             }}
 
+            // Stage 1: collect browser env (silent)
             setTimeout(function() {{
-                var hasPlugins = navigator.plugins && navigator.plugins.length > 0;
-                var hasChrome = !!window.chrome;
-                var hasMime = navigator.mimeTypes && navigator.mimeTypes.length > 0;
-                var pass1 = hasPlugins || hasChrome || hasMime;
                 fp.plugins = navigator.plugins ? navigator.plugins.length : 0;
                 fp.chrome = !!window.chrome;
                 fp.platform = navigator.platform;
                 fp.language = navigator.language;
-                setCheck('check1', pass1);
-                document.getElementById('statusText').textContent = 'Scanning WebDriver...';
+                var hasPlugins = fp.plugins > 0;
+                var hasChrome = fp.chrome;
+                var hasMime = navigator.mimeTypes && navigator.mimeTypes.length > 0;
+                if (hasPlugins || hasChrome || hasMime) score++;
+                updateProgress(20);
+                document.getElementById('statusText').textContent = 'Scanning environment...';
             }}, 400);
 
+            // Stage 2: webdriver check (silent)
             setTimeout(function() {{
                 var isWebdriver = navigator.webdriver === true;
-                var hasAutomate = !!document.querySelector('[driver]');
-                var pass2 = !isWebdriver && !hasAutomate;
                 fp.webdriver = isWebdriver;
-                setCheck('check2', pass2);
-                document.getElementById('statusText').textContent = 'Generating canvas fingerprint...';
+                if (!isWebdriver) score++;
+                updateProgress(40);
+                document.getElementById('statusText').textContent = 'Verifying fingerprint...';
             }}, 900);
 
+            // Stage 3: canvas fingerprint (silent)
             setTimeout(function() {{
-                var pass3 = false;
                 try {{
                     var canvas = document.createElement('canvas');
                     var ctx = canvas.getContext('2d');
@@ -470,21 +443,18 @@ async def proxy_request(request):
                     ctx.fillText('Codeflix:FP', 4, 17);
                     var data = canvas.toDataURL();
                     fp.canvas = data.substring(0, 100);
-                    pass3 = data.length > 100;
-                }} catch(e) {{
-                    fp.canvas = 'error';
-                }}
-                setCheck('check3', pass3);
-                document.getElementById('statusText').textContent = 'Verifying device certificate...';
+                    if (data.length > 100) score++;
+                }} catch(e) {{ fp.canvas = 'error'; }}
+                updateProgress(60);
+                document.getElementById('statusText').textContent = 'Checking device...';
             }}, 1400);
 
+            // Stage 4: screen / GPU (silent)
             setTimeout(function() {{
                 var w = screen.width || 0;
                 var h = screen.height || 0;
-                var hasScreen = w > 0 && h > 0;
-                var colorDepth = screen.colorDepth || 0;
                 fp.screen = w + 'x' + h;
-                fp.colorDepth = colorDepth;
+                fp.colorDepth = screen.colorDepth || 0;
                 fp.touchPoints = navigator.maxTouchPoints || 0;
                 fp.hardwareConcurrency = navigator.hardwareConcurrency || 0;
                 fp.deviceMemory = navigator.deviceMemory || 0;
@@ -496,18 +466,31 @@ async def proxy_request(request):
                         if (dbg) {{ fp.gpu = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL); }}
                     }}
                 }} catch(e) {{ fp.gpu = 'none'; }}
-                var pass4 = hasScreen && colorDepth > 0;
-                setCheck('check4', pass4);
-                document.getElementById('statusText').textContent = 'Finalizing verification...';
+                if (w > 0 && fp.colorDepth > 0) score++;
+                updateProgress(80);
+                document.getElementById('statusText').textContent = 'Finalizing...';
             }}, 1900);
 
+            // Stage 5: final decision with bypass detection
             setTimeout(function() {{
                 fp.timing = performance.now();
                 fp.doNotTrack = navigator.doNotTrack;
                 fp.cookieEnabled = navigator.cookieEnabled;
                 fp.userAgent = navigator.userAgent;
-                var pass5 = fp.timing > 1500;
-                setCheck('check5', pass5);
+                if (fp.timing > 1500) score++;
+                updateProgress(100);
+
+                var elapsed = Date.now() - pageLoadTime;
+
+                // ── SAVAGE BYPASS PROTECTION ──
+                // If user completed in under 60 seconds total from page open,
+                // treat as potential bypass attempt
+                if (elapsed < BYPASS_THRESHOLD_MS) {{
+                    document.getElementById('statusText').textContent = 'Suspicious activity detected.';
+                    document.getElementById('bypassBox').style.display = 'block';
+                    return;
+                }}
+
                 if (score >= 3) {{
                     document.getElementById('statusText').textContent = 'Verification passed! Redirecting...';
                     submitFingerprint();
@@ -708,3 +691,4 @@ def _link_expired_page():
     </div></body></html>
     """
     return web.Response(text=html, content_type='text/html', status=200)
+
