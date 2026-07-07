@@ -86,11 +86,11 @@ async def start_command(client: Client, message: Message):
                 if token_issued_at is None or token_issued_at == 0:
                     await db.update_verify_status(id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=0)
                     return await message.reply(
-                        f"🐛 DEBUG: token_issued_at={token_issued_at} | verify_status keys={list(verify_status.keys())}\n\n"
+                     #   f"🐛 DEBUG: token_issued_at={token_issued_at} | verify_status keys={list(verify_status.keys())}\n\n"
                         "⚠️ 𝖲𝖾𝗌𝗌𝗂𝗈𝗇 𝖾𝗑𝗉𝗂𝗋𝖾𝖽. 𝖯𝗅𝖾𝖺𝗌𝖾 /start 𝖺𝗀𝖺𝗂𝗇."
                     )
                 elapsed = time.time() - token_issued_at
-                if elapsed < 150:
+                if elapsed < 120:
                     await db.update_verify_status(id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=0)
                     return await message.reply(
                         "⚠️ <b>Bypass Detected</b>\n\n"
@@ -100,7 +100,7 @@ async def start_command(client: Client, message: Message):
                         parse_mode=ParseMode.HTML
                     )
                 # DEBUG: show elapsed for testing — remove after confirming
-                await message.reply(f"🐛 DEBUG: elapsed={int(elapsed)}s | token_issued_at={token_issued_at} | passed bypass check")
+              #  await message.reply(f"🐛 DEBUG: elapsed={int(elapsed)}s | token_issued_at={token_issued_at} | passed bypass check")
 
                 await db.update_verify_status(id, is_verified=True, verified_time=time.time())
                 current = await db.get_verify_count(id)
