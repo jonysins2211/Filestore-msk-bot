@@ -90,7 +90,7 @@ async def start_command(client: Client, message: Message):
                         "⚠️ 𝖲𝖾𝗌𝗌𝗂𝗈𝗇 𝖾𝗑𝗉𝗂𝗋𝖾𝖽. 𝖯𝗅𝖾𝖺𝗌𝖾 /start 𝖺𝗀𝖺𝗂𝗇."
                     )
                 elapsed = time.time() - token_issued_at
-                if elapsed < 120:
+                if elapsed < 80:
                     await db.update_verify_status(id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=0)
                     return await message.reply(
                         "⚠️ <b>Bypass Detected</b>\n\n"
