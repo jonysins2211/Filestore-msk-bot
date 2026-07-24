@@ -48,7 +48,7 @@ VERIFY_EXPIRE = int(os.environ.get('VERIFY_EXPIRE', 43200)) # Add time in second
 BASE_URL = os.environ.get("BASE_URL", "https://frantic-marijo-wickson-2faa9b4a.koyeb.app/")
 # Secret key for hash algorithms — keep private
 HASH_SECRET_KEY = os.environ.get("HASH_SECRET_KEY", "aX7q2mN9pK4rT8vL3eW6sH1bD5cF0jZ2")
-TUT_VID = os.environ.get("TUT_VID","https://t.me/ML_Files/17")
+TUT_VID = os.environ.get("TUT_VID","https://t.me/ML_Files/36")
 
 #--------------------------------------------
 
