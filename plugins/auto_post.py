@@ -27,11 +27,16 @@ import re
 
 import aiohttp
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot import Bot
 from config import AUTO_POST_CHANNEL, AUTO_POST_ENABLED, OWNER_ID, TMDB_API_KEY
+try:
+    from config import TG_BOT_TOKEN
+except Exception:  # older config without the var
+    TG_BOT_TOKEN = ""
 from helper_func import admin
 
 logger = logging.getLogger(__name__)
@@ -207,12 +212,29 @@ def build_caption(info, tmdb=None, link=None):
     if runtime:
         lines.append(f"⏰ <b>Runtime:</b> {runtime}")
     if link:
-        download = (f'——— <a href="{html.escape(link, quote=True)}">'
-                    "⬇️ <b>DOWNLOAD LINK</b> ⬇️</a> ———")
+        download = (f'——— ⬇️ <a href="{html.escape(link, quote=True)}">'
+                    "<b>DOWNLOAD LINK</b></a> ⬇️ ———")
     else:
         download = "——— ⬇️ <b>DOWNLOAD LINK</b> ⬇️ ———"
     return ("<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
             + download)
+
+
+_DOWNLOAD_LINE_RE = re.compile(
+    r"^.*DOWNLOAD LINK.*$", re.MULTILINE)
+
+
+def ensure_clickable_caption(caption, link):
+    """Pending selections created before the clickable-link fix store
+    a plain-text DOWNLOAD LINK line in Mongo; repair it at post time
+    so tapping an old selection still posts a clickable line."""
+    if not caption or not link or "<a href" in caption:
+        return caption
+    line = (f'——— ⬇️ <a href="{html.escape(link, quote=True)}">'
+            "<b>DOWNLOAD LINK</b></a> ⬇️ ———")
+    if _DOWNLOAD_LINE_RE.search(caption):
+        return _DOWNLOAD_LINE_RE.sub(line, caption, count=1)
+    return caption + "\n\n" + line
 
 
 # ------------------------------------------------------------------
@@ -551,13 +573,53 @@ def _post_markup(link):
         [[InlineKeyboardButton("🚀 GET YOUR FILES 🚀", url=link)]])
 
 
+def _botapi_payload(channel_id, caption, backdrop_url, link):
+    """Bot API payload with a blue (style=primary) button. Pyrofork
+    2.3.61/2.3.69 InlineKeyboardButton has no style support, so the
+    channel post goes through Bot API HTTP; pyrofork is fallback."""
+    markup = {"inline_keyboard": [[{
+        "text": "🚀 GET YOUR FILES 🚀", "url": link,
+        "style": "primary"}]]}
+    if backdrop_url:
+        return "sendPhoto", {"chat_id": channel_id, "photo": backdrop_url,
+                             "caption": caption, "parse_mode": "HTML",
+                             "reply_markup": markup}
+    return "sendMessage", {"chat_id": channel_id, "text": caption,
+                           "parse_mode": "HTML", "reply_markup": markup,
+                           "link_preview_options": {"is_disabled": True}}
+
+
+async def _send_post_botapi(channel_id, caption, backdrop_url, link):
+    method, payload = _botapi_payload(channel_id, caption,
+                                      backdrop_url, link)
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}"
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload) as resp:
+            data = await resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Bot API {method} failed: "
+                           f"{data.get('description', data)}")
+    from types import SimpleNamespace
+    return SimpleNamespace(id=data["result"]["message_id"], link=None)
+
+
 async def _send_post(client, channel_id, caption, backdrop_url, link):
+    if TG_BOT_TOKEN:
+        try:
+            return await _send_post_botapi(channel_id, caption,
+                                           backdrop_url, link)
+        except Exception as e:
+            logger.warning("auto_post: Bot API post failed (%s), "
+                           "falling back to pyrofork (default colour)", e)
     if backdrop_url:
         return await _send_with_floodwait_retry(lambda: client.send_photo(
             channel_id, photo=backdrop_url, caption=caption,
-            reply_markup=_post_markup(link)))
+            reply_markup=_post_markup(link),
+            parse_mode=ParseMode.HTML))
     return await _send_with_floodwait_retry(lambda: client.send_message(
         channel_id, caption, reply_markup=_post_markup(link),
+        parse_mode=ParseMode.HTML,
         disable_web_page_preview=True))
 
 
@@ -567,7 +629,9 @@ async def _post_to_channel(client, pending, channel_id):
     if await _already_posted(range_key, channel_id):
         return False, "already posted"
     try:
-        sent = await _send_post(client, channel_id, pending["caption"],
+        sent = await _send_post(client, channel_id,
+                                ensure_clickable_caption(
+                                    pending["caption"], pending["link"]),
                                 pending.get("backdrop_url"), pending["link"])
     except Exception as e:
         logger.exception("auto_post: post to %s failed (bot admin with "
@@ -674,10 +738,11 @@ async def auto_post(client, db_chat_id, ids, file_count, link):
         if backdrop_url:
             await _send_with_floodwait_retry(lambda: client.send_photo(
                 OWNER_ID, photo=backdrop_url, caption=preview,
-                reply_markup=markup))
+                reply_markup=markup, parse_mode=ParseMode.HTML))
         else:
             await _send_with_floodwait_retry(lambda: client.send_message(
                 OWNER_ID, preview, reply_markup=markup,
+                parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True))
         logger.info("auto_post: selection PM sent for %r (%d channels)",
                     info["display_title"], len(channels))
