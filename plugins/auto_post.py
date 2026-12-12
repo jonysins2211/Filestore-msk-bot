@@ -207,10 +207,10 @@ def build_caption(info, tmdb=None, link=None):
     if runtime:
         lines.append(f"⏰ <b>Runtime:</b> {runtime}")
     if link:
-        download = (f'—— <a href="{html.escape(link, quote=True)}">'
-                    "⬇️ <b>DOWNLOAD LINK</b> ⬇️</a> ——")
+        download = (f'——— <a href="{html.escape(link, quote=True)}">'
+                    "⬇️ <b>DOWNLOAD LINK</b> ⬇️</a> ———")
     else:
-        download = "—— ⬇️ <b>DOWNLOAD LINK</b> ⬇️ ——"
+        download = "——— ⬇️ <b>DOWNLOAD LINK</b> ⬇️ ———"
     return ("<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
             + download)
 
