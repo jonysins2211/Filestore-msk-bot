@@ -722,7 +722,7 @@ async def autopost_callback(client, callback):
 
 
 @Bot.on_message(
-    filters.private & admin & filters.command("addpostchannel"), group=-1
+    filters.private & admin & filters.command(["addpostchannel", "autopostchannel", "addpostchannell"]), group=-1
 )
 async def addpostchannel_cmd(client: Client, message: Message):
     parts = (message.text or "").split(maxsplit=2)
@@ -764,7 +764,7 @@ async def delpostchannel_cmd(client: Client, message: Message):
 
 
 @Bot.on_message(
-    filters.private & admin & filters.command("postchannels"), group=-1
+    filters.private & admin & filters.command(["postchannels", "postchannel"]), group=-1
 )
 async def postchannels_cmd(client: Client, message: Message):
     channels = await list_post_channels(client)

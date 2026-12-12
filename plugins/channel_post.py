@@ -19,7 +19,21 @@ from bot import Bot
 from config import *
 from helper_func import encode, admin
 
-@Bot.on_message(filters.private & admin & ~filters.command(['start', 'commands','users','broadcast','batch', 'custom_batch', 'genlink','stats', 'dlt_time', 'check_dlt_time', 'dbroadcast', 'ban', 'unban', 'banlist', 'addchnl', 'delchnl', 'listchnl', 'fsub_mode', 'pbroadcast', 'add_admin', 'deladmin', 'admins', 'addpremium', 'premium_users', 'remove_premium', 'myplan', 'count', 'delreq']))
+def _is_command_like(_, __, message):
+    # Any text message starting with "/" is a command (known, typo or
+    # unknown) and must never be copied to the DB channel or turned
+    # into a link. The old exclusion list missed new commands
+    # (/autobatch, /autopost, /addpostchannel, ...) and every typo.
+    # Media messages have no .text (caption is separate), so a file
+    # with a caption starting with "/" still counts as a file.
+    text = getattr(message, "text", None)
+    return bool(text and text.lstrip().startswith("/"))
+
+
+command_like = filters.create(_is_command_like)
+
+
+@Bot.on_message(filters.private & admin & ~command_like)
 async def channel_post(client: Client, message: Message):
     reply_text = await message.reply_text("Please Wait...!", quote = True)
     try:

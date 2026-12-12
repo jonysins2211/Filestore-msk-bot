@@ -23,6 +23,8 @@ _COMMANDS = [
     'fsub_mode', 'pbroadcast', 'add_admin', 'deladmin', 'admins',
     'addpremium', 'premium_users', 'remove_premium', 'myplan',
     'count', 'delreq', 'autobatch', 'hash',
+    'autopost', 'addpostchannel', 'autopostchannel',
+    'addpostchannell', 'delpostchannel', 'postchannels', 'postchannel',
 ]
 
 
