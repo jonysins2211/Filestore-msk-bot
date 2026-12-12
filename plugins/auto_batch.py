@@ -1,6 +1,9 @@
 # Auto batch: files forwarded/posted directly in the DB (file store)
-# channel are grouped; AUTO_BATCH_TIMEOUT seconds after the last file,
-# one batch link is posted in the same channel.
+# channel are grouped; AUTO_BATCH_TIMEOUT seconds after the last item,
+# one batch link is posted in the same channel. A sticker/animation/
+# photo banner posted right after the files joins the pending group
+# (extends the range, resets the timer) so delivery includes it, but
+# never starts a batch on its own.
 # Bot-copied files (from PM /batch, /custom_batch, channel_post) are
 # excluded via outgoing/self/silent checks, so existing flows are
 # untouched. Delivery, verify and force-sub reuse plugins/start.py.
@@ -23,40 +26,53 @@ _state = {"enabled": bool(AUTO_BATCH_ENABLED)}
 
 class AutoBatcher:
     """Groups message IDs per channel; closes a group after `timeout`
-    seconds with no new file, then calls on_batch(chat_id, ids)."""
+    seconds with no new item, then calls
+    on_batch(chat_id, ids, file_count). Files (document/video/audio)
+    start a group; banners (sticker/animation/photo) only join a
+    group that is already pending."""
 
     def __init__(self, timeout, on_batch):
         self.timeout = timeout
         self.on_batch = on_batch
-        self._pending = {}  # chat_id -> [message_id, ...]
+        self._pending = {}  # chat_id -> [(message_id, is_file), ...]
         self._timers = {}   # chat_id -> asyncio.Task
 
-    def add(self, chat_id, message_id):
-        self._pending.setdefault(chat_id, []).append(message_id)
+    def add(self, chat_id, message_id, is_file=True):
+        if not is_file and chat_id not in self._pending:
+            return False  # banner alone never starts a batch
+        self._pending.setdefault(chat_id, []).append((message_id, is_file))
         old = self._timers.get(chat_id)
         if old and not old.done():
             old.cancel()
         self._timers[chat_id] = asyncio.ensure_future(self._close_later(chat_id))
+        return True
 
     async def _close_later(self, chat_id):
         try:
             await asyncio.sleep(self.timeout)
         except asyncio.CancelledError:
             return
-        ids = self._pending.pop(chat_id, [])
+        items = self._pending.pop(chat_id, [])
         self._timers.pop(chat_id, None)
-        if ids:
-            await self.on_batch(chat_id, ids)
+        if items:
+            ids = [mid for mid, _ in items]
+            file_count = sum(1 for _, is_file in items if is_file)
+            await self.on_batch(chat_id, ids, file_count)
 
 
-async def _post_batch_link(client, chat_id, ids):
+async def _post_batch_link(client, chat_id, ids, file_count):
     first, last = min(ids), max(ids)
     if len(ids) == 1:
         string = f"get-{first * abs(chat_id)}"
         text = "<b>📦 File Link (1 File)</b>"
+    elif file_count == 1:
+        # One file + banner(s): range link so the banner is delivered,
+        # but the label still counts files only.
+        string = f"get-{first * abs(chat_id)}-{last * abs(chat_id)}"
+        text = "<b>📦 File Link (1 File)</b>"
     else:
         string = f"get-{first * abs(chat_id)}-{last * abs(chat_id)}"
-        text = f"<b>📦 Batch Link ({len(ids)} Files)</b>"
+        text = f"<b>📦 Batch Link ({file_count} Files)</b>"
     link = f"https://movieloverz-files.vercel.app?file_id={await encode(string)}"
     reply_markup = None
     if not DISABLE_CHANNEL_BUTTON:
@@ -81,7 +97,7 @@ def _batcher_for(client):
     if key not in _batchers:
         _batchers[key] = AutoBatcher(
             AUTO_BATCH_TIMEOUT,
-            lambda chat_id, ids: _post_batch_link(client, chat_id, ids),
+            lambda chat_id, ids, n: _post_batch_link(client, chat_id, ids, n),
         )
     return _batchers[key]
 
@@ -100,7 +116,10 @@ def _is_bot_post(message):
 
 
 @Bot.on_message(
-    filters.channel & (filters.document | filters.video | filters.audio)
+    filters.channel & (
+        filters.document | filters.video | filters.audio
+        | filters.sticker | filters.animation | filters.photo
+    )
 )
 async def auto_batch_channel_post(client: Client, message: Message):
     if not _state["enabled"]:
@@ -110,7 +129,14 @@ async def auto_batch_channel_post(client: Client, message: Message):
         return
     if _is_bot_post(message):
         return
-    _batcher_for(client).add(message.chat.id, message.id)
+    # Files start/extend a group; sticker/animation/photo banners
+    # only join a pending group (see AutoBatcher.add).
+    is_file = bool(
+        getattr(message, "document", None)
+        or getattr(message, "video", None)
+        or getattr(message, "audio", None)
+    )
+    _batcher_for(client).add(message.chat.id, message.id, is_file=is_file)
 
 
 @Bot.on_message(
