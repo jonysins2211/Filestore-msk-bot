@@ -98,7 +98,7 @@ AUTO_BATCH_TIMEOUT = int(os.environ.get("AUTO_BATCH_TIMEOUT", "10"))
 #with landscape TMDB backdrop + Get Files button. 0 = disabled.
 AUTO_POST_CHANNEL = int(os.environ.get("AUTO_POST_CHANNEL", "0"))
 AUTO_POST_ENABLED = os.environ.get("AUTO_POST_ENABLED", "True").lower() in ("true", "1", "yes")
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "1ba98a04426a253bc7cb4be687abe2ed")
 #--------------------------------------------
 BOT_STATS_TEXT = "<b>BOT UPTIME</b>\n{uptime}"
 USER_REPLY_TEXT = "Hi bro, This is not Movie search bot, check Our Main chennel For Movie search bots - @Movie_Loverzz"
