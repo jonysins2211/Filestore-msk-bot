@@ -96,7 +96,7 @@ AUTO_BATCH_ENABLED = os.environ.get("AUTO_BATCH_ENABLED", "True").lower() in ("t
 AUTO_BATCH_TIMEOUT = int(os.environ.get("AUTO_BATCH_TIMEOUT", "10"))
 #--------------------------------------------
 BOT_STATS_TEXT = "<b>BOT UPTIME</b>\n{uptime}"
-USER_REPLY_TEXT = "ʙᴀᴋᴋᴀ ! ʏᴏᴜ ᴀʀᴇ ɴᴏᴛ ᴍʏ ꜱᴇɴᴘᴀɪ!!"
+USER_REPLY_TEXT = "Hi bro, This is not Movie search bot, check Our Main chennel For Movie search bots - @Movie_Loverzz"
 
 #==========================(BUY PREMIUM)====================#
 
