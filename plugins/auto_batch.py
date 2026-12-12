@@ -3,7 +3,9 @@
 # one batch link is posted in the same channel. A sticker/animation/
 # photo banner posted right after the files joins the pending group
 # (extends the range, resets the timer) so delivery includes it, but
-# never starts a batch on its own.
+# never starts a batch on its own. Only groups with 2+ files post a
+# link; a single file (even with a banner) posts nothing -- Joe
+# creates single-file links manually in the bot.
 # Bot-copied files (from PM /batch, /custom_batch, channel_post) are
 # excluded via outgoing/self/silent checks, so existing flows are
 # untouched. Delivery, verify and force-sub reuse plugins/start.py.
@@ -22,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 # Runtime switch, toggled with /autobatch on|off (starts from config).
 _state = {"enabled": bool(AUTO_BATCH_ENABLED)}
+
+# Minimum files for an auto batch link. Banners don't count.
+MIN_FILES = 2
 
 
 class AutoBatcher:
@@ -57,22 +62,16 @@ class AutoBatcher:
         if items:
             ids = [mid for mid, _ in items]
             file_count = sum(1 for _, is_file in items if is_file)
-            await self.on_batch(chat_id, ids, file_count)
+            if file_count >= MIN_FILES:
+                await self.on_batch(chat_id, ids, file_count)
+            # else: single file (+ banner) -> no auto link, discard.
 
 
 async def _post_batch_link(client, chat_id, ids, file_count):
     first, last = min(ids), max(ids)
-    if len(ids) == 1:
-        string = f"get-{first * abs(chat_id)}"
-        text = "<b>📦 File Link (1 File)</b>"
-    elif file_count == 1:
-        # One file + banner(s): range link so the banner is delivered,
-        # but the label still counts files only.
-        string = f"get-{first * abs(chat_id)}-{last * abs(chat_id)}"
-        text = "<b>📦 File Link (1 File)</b>"
-    else:
-        string = f"get-{first * abs(chat_id)}-{last * abs(chat_id)}"
-        text = f"<b>📦 Batch Link ({file_count} Files)</b>"
+    # Range covers files + any banner; label counts files only.
+    string = f"get-{first * abs(chat_id)}-{last * abs(chat_id)}"
+    text = f"<b>📦 Batch Link ({file_count} Files)</b>"
     link = f"https://movieloverz-files.vercel.app?file_id={await encode(string)}"
     reply_markup = None
     if not DISABLE_CHANNEL_BUTTON:
@@ -149,11 +148,11 @@ async def autobatch_toggle(client: Client, message: Message):
         _state["enabled"] = arg == "on"
         await message.reply_text(
             f"✅ Auto batch is now <b>{'ON' if _state['enabled'] else 'OFF'}</b> "
-            f"(timeout: {AUTO_BATCH_TIMEOUT}s)."
+            f"(timeout: {AUTO_BATCH_TIMEOUT}s, min {MIN_FILES} files)."
         )
     else:
         await message.reply_text(
             f"Auto batch is <b>{'ON' if _state['enabled'] else 'OFF'}</b> "
-            f"(timeout: {AUTO_BATCH_TIMEOUT}s).\n"
+            f"(timeout: {AUTO_BATCH_TIMEOUT}s, min {MIN_FILES} files).\n"
             "Usage: <code>/autobatch on</code> | <code>/autobatch off</code>"
         )
