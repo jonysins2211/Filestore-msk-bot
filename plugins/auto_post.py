@@ -8,8 +8,10 @@
 # separator, and a 🚀 GET YOUR FILES 🚀 button pointing at the batch
 # link. Title/poster/genre/rating/runtime are automatic (TMDB);
 # Audio is exactly the languages in the files' captions.
-# Poster is automatic and landscape-only: TMDB backdrop_path;
-# portrait poster_path is never used. If TMDB has no backdrop (or no
+# Poster is automatic and landscape-only, preferring an English
+# backdrop with the title text on it (TMDB /images, iso_639_1=en)
+# over a textless backdrop; portrait poster_path is never used.
+# If TMDB has no backdrop (or no
 # TMDB_API_KEY), the post is text-only and unknown rating/genre/
 # runtime lines are omitted.
 # Auto-post failure never blocks the DB-channel batch link: the caller
@@ -181,10 +183,12 @@ def format_runtime(minutes):
     return f"{hours}h {mins}m" if mins else f"{hours}h"
 
 
-def build_caption(info, tmdb=None):
+def build_caption(info, tmdb=None, link=None):
     """Joe's screenshot format (Bad Day post): blockquote with
     🎬 Title / separator / ⭐ IMDb / 🎭 Genres / 🈳 Audio /
-    ⏰ Runtime, then the DOWNLOAD LINK separator line. Unknown
+    ⏰ Runtime, then the DOWNLOAD LINK separator line -- clickable
+    hyperlink to the batch link when link is given (Joe: plain text
+    rakudadhu). Unknown
     rating/genres/runtime/audio lines are omitted. Bot parse mode
     is HTML (bot.py set_parse_mode), <blockquote> already used in
     config texts."""
@@ -202,8 +206,13 @@ def build_caption(info, tmdb=None):
     runtime = format_runtime(tmdb.get("runtime_mins"))
     if runtime:
         lines.append(f"⏰ <b>Runtime:</b> {runtime}")
+    if link:
+        download = (f'—— <a href="{html.escape(link, quote=True)}">'
+                    "⬇️ <b>DOWNLOAD LINK</b> ⬇️</a> ——")
+    else:
+        download = "—— ⬇️ <b>DOWNLOAD LINK</b> ⬇️ ——"
     return ("<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
-            "—— ⬇️ <b>DOWNLOAD LINK</b> ⬇️ ——")
+            + download)
 
 
 # ------------------------------------------------------------------
@@ -224,7 +233,7 @@ _GENRE_NAMES = {
 }
 
 
-def _tmdb_info_from(best, details):
+def _tmdb_info_from(best, details, backdrop_override=None):
     """best = search result, details = /movie|tv/{id} or None.
     Rating is TMDB vote_average, labelled IMDb per Joe's format.
     Runtime: movie 'runtime', TV 'episode_run_time' (first value)."""
@@ -244,13 +253,48 @@ def _tmdb_info_from(best, details):
     if not runtime:
         ep_times = src.get("episode_run_time") or []
         runtime = ep_times[0] if ep_times else None
-    backdrop = src.get("backdrop_path") or best.get("backdrop_path")
+    backdrop = (backdrop_override or src.get("backdrop_path")
+                or best.get("backdrop_path"))
     return {
         "genres": genres,
         "rating": rating,
         "runtime_mins": runtime,
         "backdrop_url": f"{TMDB_IMAGE_BASE}{backdrop}" if backdrop else None,
     }
+
+
+def _pick_backdrop_path(images_data):
+    """Choose a landscape backdrop from TMDB /images response,
+    preferring English backdrops (iso_639_1 == 'en', title text
+    burned in -- Joe: title name unna poster) over textless ones,
+    even if the textless one is higher voted. Within a language
+    group: width >= 1280 first, then vote_average, vote_count,
+    width. Portrait images are never returned."""
+    backdrops = []
+    for img in (images_data or {}).get("backdrops") or []:
+        if not img.get("file_path"):
+            continue
+        width = img.get("width") or 0
+        height = img.get("height") or 0
+        aspect = img.get("aspect_ratio")
+        if not aspect and width and height:
+            aspect = width / height
+        if not aspect or aspect <= 1.3:
+            continue  # landscape only
+        backdrops.append(img)
+    if not backdrops:
+        return None
+
+    def rank(img):
+        return (1 if (img.get("width") or 0) >= 1280 else 0,
+                img.get("vote_average") or 0,
+                img.get("vote_count") or 0,
+                img.get("width") or 0)
+
+    english = [i for i in backdrops if i.get("iso_639_1") == "en"]
+    pool = english or backdrops
+    return max(pool, key=rank)["file_path"]
+
 
 async def _tmdb_get(session, path, params):
     params = dict(params, api_key=TMDB_API_KEY)
@@ -285,7 +329,18 @@ async def fetch_tmdb_info(title, year=None, is_series=False):
                 return None
             best = results[0]
             details = await _tmdb_get(session, f"{media}/{best['id']}", {})
-            return _tmdb_info_from(best, details)
+            # Title-text backdrop: /images with English + textless.
+            # Failure here only loses the nicer poster, never the post.
+            backdrop_override = None
+            try:
+                images = await _tmdb_get(
+                    session, f"{media}/{best['id']}/images",
+                    {"include_image_language": "en,null"})
+                backdrop_override = _pick_backdrop_path(images)
+            except Exception as e:
+                logger.warning("auto_post: TMDB images failed: %s", e)
+            return _tmdb_info_from(best, details,
+                                   backdrop_override=backdrop_override)
     except Exception as e:
         logger.warning("auto_post: TMDB lookup failed for %r: %s", title, e)
         return None
@@ -596,7 +651,7 @@ async def auto_post(client, db_chat_id, ids, file_count, link):
         tmdb = await fetch_tmdb_info(info["title"], info["year"],
                                      info["is_series"])
         backdrop_url = tmdb["backdrop_url"] if tmdb else None
-        caption = build_caption(info, tmdb)
+        caption = build_caption(info, tmdb, link)
 
         pending = {
             "_id": pid,
