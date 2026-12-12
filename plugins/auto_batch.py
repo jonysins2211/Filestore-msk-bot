@@ -86,6 +86,14 @@ async def _post_batch_link(client, chat_id, ids, file_count):
         )
     except Exception as e:
         logger.exception("auto_batch: failed to post batch link: %s", e)
+        return
+    # Auto post to main channel (Filterbot-style). Best-effort:
+    # failure here never affects the batch link posted above.
+    try:
+        from plugins.auto_post import auto_post
+        await auto_post(client, chat_id, ids, file_count, link)
+    except Exception as e:
+        logger.exception("auto_batch: auto_post failed: %s", e)
 
 
 _batchers = {}  # id(client) -> AutoBatcher (one bot client in practice)

@@ -94,6 +94,11 @@ DISABLE_CHANNEL_BUTTON = os.environ.get("DISABLE_CHANNEL_BUTTON", None) == 'True
 #posted in the channel, AUTO_BATCH_TIMEOUT seconds after the last file
 AUTO_BATCH_ENABLED = os.environ.get("AUTO_BATCH_ENABLED", "True").lower() in ("true", "1", "yes")
 AUTO_BATCH_TIMEOUT = int(os.environ.get("AUTO_BATCH_TIMEOUT", "10"))
+#Auto post: batch link also posted to AUTO_POST_CHANNEL (main channel)
+#with landscape TMDB backdrop + Get Files button. 0 = disabled.
+AUTO_POST_CHANNEL = int(os.environ.get("AUTO_POST_CHANNEL", "0"))
+AUTO_POST_ENABLED = os.environ.get("AUTO_POST_ENABLED", "True").lower() in ("true", "1", "yes")
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
 #--------------------------------------------
 BOT_STATS_TEXT = "<b>BOT UPTIME</b>\n{uptime}"
 USER_REPLY_TEXT = "Hi bro, This is not Movie search bot, check Our Main chennel For Movie search bots - @Movie_Loverzz"
