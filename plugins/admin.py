@@ -47,27 +47,24 @@ async def add_admins(client: Client, message: Message):
         )
 
     admin_list = ""
-    for id in admins:
-        try:
-            id = int(id)
-        except:
-            admin_list += f"<blockquote><b>Invalid ID: <code>{id}</code></b></blockquote>\n"
+    for raw_id in admins:
+        # Telegram user IDs are not fixed length: older accounts have
+        # 9 digits or fewer, newer ones 10+. Accept any positive ID.
+        if not raw_id.isdigit() or not (5 <= len(raw_id) <= 15):
+            admin_list += f"<blockquote><b>Invalid ID: <code>{raw_id}</code></b></blockquote>\n"
             continue
 
+        id = int(raw_id)
         if id in admin_ids:
             admin_list += f"<blockquote><b>ID <code>{id}</code> already exists.</b></blockquote>\n"
             continue
 
-        id = str(id)
-        if id.isdigit() and len(id) == 10:
-            admin_list += f"<b><blockquote>(ID: <code>{id}</code>) added.</blockquote></b>\n"
-            check += 1
-        else:
-            admin_list += f"<blockquote><b>Invalid ID: <code>{id}</code></b></blockquote>\n"
+        await db.add_admin(id)
+        admin_ids.append(id)
+        admin_list += f"<b><blockquote>(ID: <code>{id}</code>) added.</blockquote></b>\n"
+        check += 1
 
-    if check == len(admins):
-        for id in admins:
-            await db.add_admin(int(id))
+    if check:
         await pro.edit(f"<b>✅ Admin(s) added successfully:</b>\n\n{admin_list}", reply_markup=reply_markup)
     else:
         await pro.edit(
