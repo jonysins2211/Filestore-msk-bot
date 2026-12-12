@@ -93,7 +93,7 @@ DISABLE_CHANNEL_BUTTON = os.environ.get("DISABLE_CHANNEL_BUTTON", None) == 'True
 #Auto batch: files forwarded directly to DB channel get one batch link
 #posted in the channel, AUTO_BATCH_TIMEOUT seconds after the last file
 AUTO_BATCH_ENABLED = os.environ.get("AUTO_BATCH_ENABLED", "True").lower() in ("true", "1", "yes")
-AUTO_BATCH_TIMEOUT = int(os.environ.get("AUTO_BATCH_TIMEOUT", "5"))
+AUTO_BATCH_TIMEOUT = int(os.environ.get("AUTO_BATCH_TIMEOUT", "10"))
 #--------------------------------------------
 BOT_STATS_TEXT = "<b>BOT UPTIME</b>\n{uptime}"
 USER_REPLY_TEXT = "ʙᴀᴋᴋᴀ ! ʏᴏᴜ ᴀʀᴇ ɴᴏᴛ ᴍʏ ꜱᴇɴᴘᴀɪ!!"
