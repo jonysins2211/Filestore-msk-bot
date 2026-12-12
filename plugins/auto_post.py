@@ -8,12 +8,16 @@
 # separator, and a 🚀 GET YOUR FILES 🚀 button pointing at the batch
 # link. Title/poster/genre/rating/runtime are automatic (TMDB);
 # Audio is exactly the languages in the files' captions.
-# Poster is automatic and landscape-only, preferring an English
-# backdrop with the title text on it (TMDB /images, iso_639_1=en)
-# over a textless backdrop; portrait poster_path is never used.
-# If TMDB has no backdrop (or no
-# TMDB_API_KEY), the post is text-only and unknown rating/genre/
-# runtime lines are omitted.
+# Poster is automatic and landscape-only. First choice is the
+# public @BlazePosters channel (Joe): its posts carry landscape
+# backdrop links with the title art for latest OTT titles, found by
+# scraping the public preview search (t.me/s/BlazePosters?q=title)
+# -- bot needs no admin/member access there. Fallback is TMDB,
+# preferring an English backdrop with the title text on it (TMDB
+# /images, iso_639_1=en) over a textless backdrop; portrait
+# poster_path is never used. If neither has a backdrop, the post
+# is text-only and unknown rating/genre/runtime lines are omitted.
+# Genre/rating/runtime still come from TMDB when available.
 # Auto-post failure never blocks the DB-channel batch link: the caller
 # in auto_batch.py wraps this in try/except, and everything here is
 # best-effort with bounded timeouts.
@@ -21,9 +25,11 @@
 import asyncio
 import hashlib
 import html
+import os
 import time
 import logging
 import re
+from urllib.parse import quote_plus, urlparse
 
 import aiohttp
 from pyrogram import Client, filters
@@ -37,6 +43,14 @@ try:
     from config import TG_BOT_TOKEN
 except Exception:  # older config without the var
     TG_BOT_TOKEN = ""
+try:
+    from config import BLAZE_POSTERS_ENABLED, BLAZE_POSTERS_CHANNEL
+except Exception:  # config without the vars: env/defaults (Joe's
+    # config.py edits are never overwritten by this feature)
+    BLAZE_POSTERS_ENABLED = os.environ.get(
+        "BLAZE_POSTERS_ENABLED", "True").lower() in ("true", "1", "yes")
+    BLAZE_POSTERS_CHANNEL = os.environ.get(
+        "BLAZE_POSTERS_CHANNEL", "BlazePosters")
 from helper_func import admin
 
 logger = logging.getLogger(__name__)
@@ -366,6 +380,204 @@ async def fetch_tmdb_info(title, year=None, is_series=False):
     except Exception as e:
         logger.warning("auto_post: TMDB lookup failed for %r: %s", title, e)
         return None
+
+
+# ------------------------------------------------------------------
+# BlazePosters backdrop source (Joe): public channel posts latest
+# OTT landscape backdrop links (title art) as
+#   <backdrop URL>
+#   Portrait : Click Here
+#   Title (Year)
+# Scraped via the public preview search t.me/s/<channel>?q=<title>;
+# bot needs no admin/member access in that channel. Any failure
+# (timeout, format change, no exact match) falls back to TMDB and
+# never blocks the post.
+# ------------------------------------------------------------------
+
+BLAZE_TIMEOUT_S = 10
+BLAZE_CACHE_TTL_S = 6 * 3600        # hit
+BLAZE_NEGATIVE_TTL_S = 30 * 60      # miss (channel may post later)
+BLAZE_CACHE_MAX = 200
+_blaze_cache = {}  # (norm_title, year, is_series) -> (expires_at, url|None)
+
+_BLAZE_UA = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+_BLAZE_MSG_SPLIT_RE = re.compile(r"tgme_widget_message_wrap")
+_BLAZE_TEXT_RE = re.compile(
+    r"tgme_widget_message_text[^>]*>(.*?)</div>", re.DOTALL)
+_BLAZE_ANCHOR_RE = re.compile(
+    r'<a\s+[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+_BLAZE_BOLD_RE = re.compile(r"<b>(.*?)</b>", re.DOTALL | re.IGNORECASE)
+_BLAZE_TAG_RE = re.compile(r"<[^>]+>")
+# Season suffixes on series posts: "Title Season 1", "Title - Season 2"
+_BLAZE_SEASON_RE = re.compile(
+    r"[\s\-–—:]*\b(?:season|s)\s*0*\d{1,2}\b.*$", re.IGNORECASE)
+_BLAZE_KNOWN_CDN = ("nflxso.net", "media-amazon.com", "sonyliv.com",
+                    "hotstar.com", "hulu.com", "ibb.co", "district.in",
+                    "zee5.com", "jiocinema.com", "aha.video",
+                    "sunxt.com", "etvwin.com")
+
+
+def _blaze_norm_title(text):
+    """Lowercase, drop year/season suffix + punctuation, collapse
+    spaces. Hindi/other-script title variants simply won't equal
+    the English query title, so they are skipped naturally."""
+    text = html.unescape(_BLAZE_TAG_RE.sub(" ", text or ""))
+    text = re.sub(r"\(\s*(?:19|20)\d{2}\s*\)", " ", text)
+    text = _BLAZE_SEASON_RE.sub("", text)
+    text = re.sub(r"[^\w\s]", " ", text.lower(), flags=re.UNICODE)
+    return " ".join(text.split())
+
+
+def _blaze_year_of(text):
+    m = re.search(r"\(\s*((?:19|20)\d{2})\s*\)", text or "")
+    return m.group(1) if m else None
+
+
+def _blaze_valid_backdrop(url):
+    """https image URL, not a t.me/telesco thumb, not portrait."""
+    if not url or len(url) > 2000:
+        return False
+    url = html.unescape(url.strip())
+    if "portrait" in url.lower():
+        return False
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not parsed.netloc:
+        return False
+    host = parsed.netloc.lower()
+    if host in ("t.me", "telegram.me") or host.endswith("telesco.pe"):
+        return False
+    path = parsed.path.lower()
+    if path.endswith((".jpg", ".jpeg", ".png", ".webp")):
+        return True
+    # Extension-less CDN art (Hotstar -h, Hulu artwork, ...).
+    return any(host == cdn or host.endswith("." + cdn)
+               for cdn in _BLAZE_KNOWN_CDN)
+
+
+def _blaze_landscape_score(url):
+    low = url.lower()
+    score = 0
+    if "1920" in low and "1080" in low:
+        score += 3
+    if "landscape" in low:
+        score += 3
+    if low.rstrip("/").endswith("-h") or "-h?" in low:  # Hotstar horiz.
+        score += 2
+    # OTT CDN art (title logo) beats generic image-host uploads.
+    if any(cdn in low for cdn in _BLAZE_KNOWN_CDN if cdn != "ibb.co"):
+        score += 2
+    return score
+
+
+def parse_blaze_results(page_html, title, year=None, is_series=False):
+    """Pick the backdrop URL for title/year from a t.me/s search
+    page. Exact normalized title match required. Year: exact match
+    preferred, no-year next, off-by-one last (release vs OTT year
+    differs in practice, e.g. file 'Bad Day (2026)' vs channel post
+    'Bad Day (2027)'); bigger year gaps are rejected -> TMDB
+    fallback. Among duplicates, landscape-looking URLs win, then
+    page order. Returns URL or None."""
+    if not page_html or not title:
+        return None
+    want = _blaze_norm_title(title)
+    if not want:
+        return None
+    candidates = []  # (landscape_score, -order, url)
+    blocks = _BLAZE_MSG_SPLIT_RE.split(page_html)[1:]
+    for order, block in enumerate(blocks):
+        m = _BLAZE_TEXT_RE.search(block)
+        if not m:
+            continue
+        text_html = m.group(1)
+        anchors = _BLAZE_ANCHOR_RE.findall(text_html)
+        # Title = bold segments that are not URLs / Portrait label.
+        bold_parts = []
+        for bold in _BLAZE_BOLD_RE.findall(text_html):
+            plain = html.unescape(_BLAZE_TAG_RE.sub("", bold)).strip()
+            if (not plain or plain.startswith("http")
+                    or plain.lower().startswith("portrait")
+                    or plain.lower() == "click here"):
+                continue
+            bold_parts.append(plain)
+        post_title = " ".join(bold_parts)
+        if not post_title:
+            # Fallback: visible text minus URLs and Portrait line.
+            plain = html.unescape(_BLAZE_TAG_RE.sub(" ", text_html))
+            plain = re.sub(r"https?://\S+", " ", plain)
+            plain = re.sub(r"Portrait\s*:?\s*Click Here", " ", plain,
+                           flags=re.IGNORECASE)
+            post_title = " ".join(plain.split())
+        if _blaze_norm_title(post_title) != want:
+            continue
+        post_year = _blaze_year_of(post_title)
+        if year and post_year:
+            gap = abs(int(year) - int(post_year))
+            if gap > 1:
+                continue  # wrong year: reject, TMDB fallback
+            year_rank = 2 if gap == 0 else 0
+        else:
+            year_rank = 1
+        for href, inner in anchors:
+            inner_plain = html.unescape(
+                _BLAZE_TAG_RE.sub("", inner)).strip()
+            if inner_plain.lower() == "click here":
+                continue  # Portrait link, never the backdrop
+            url = html.unescape(href.strip())
+            if _blaze_valid_backdrop(url):
+                candidates.append((year_rank,
+                                   _blaze_landscape_score(url),
+                                   -order, url))
+                break  # first valid backdrop link in the post
+    if not candidates:
+        return None
+    return max(candidates)[3]
+
+
+async def fetch_blaze_backdrop(title, year=None, is_series=False):
+    """Backdrop URL from @BlazePosters public search, or None.
+    In-memory cache (hit 6h, miss 30m, bounded). Never raises."""
+    if not BLAZE_POSTERS_ENABLED or not title:
+        return None
+    key = (_blaze_norm_title(title), str(year or ""), bool(is_series))
+    now = time.time()
+    hit = _blaze_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    url = None
+    try:
+        channel = str(BLAZE_POSTERS_CHANNEL).strip().lstrip("@") \
+            or "BlazePosters"
+        search_url = (f"https://t.me/s/{channel}"
+                      f"?q={quote_plus(title)}")
+        timeout = aiohttp.ClientTimeout(total=BLAZE_TIMEOUT_S)
+        headers = {"User-Agent": _BLAZE_UA}
+        async with aiohttp.ClientSession(timeout=timeout,
+                                         headers=headers) as session:
+            async with session.get(search_url) as resp:
+                if resp.status == 200:
+                    page = (await resp.text())[:2_000_000]
+                    url = parse_blaze_results(page, title, year,
+                                              is_series)
+                else:
+                    logger.warning("auto_post: BlazePosters search "
+                                   "HTTP %s", resp.status)
+    except Exception as e:
+        logger.warning("auto_post: BlazePosters lookup failed for "
+                       "%r: %s", title, e)
+        url = None
+    if len(_blaze_cache) >= BLAZE_CACHE_MAX:
+        expired = [k for k, v in _blaze_cache.items() if v[0] <= now]
+        for k in expired or list(_blaze_cache)[:50]:
+            _blaze_cache.pop(k, None)
+    ttl = BLAZE_CACHE_TTL_S if url else BLAZE_NEGATIVE_TTL_S
+    _blaze_cache[key] = (now + ttl, url)
+    if url:
+        logger.info("auto_post: BlazePosters backdrop for %r", title)
+    return url
 
 
 # ------------------------------------------------------------------
@@ -712,9 +924,22 @@ async def auto_post(client, db_chat_id, ids, file_count, link):
             return False
 
         info = parse_media_info(texts, audio_texts=caption_texts or None)
-        tmdb = await fetch_tmdb_info(info["title"], info["year"],
-                                     info["is_series"])
-        backdrop_url = tmdb["backdrop_url"] if tmdb else None
+        # BlazePosters backdrop first (title art, Joe); TMDB still
+        # supplies genre/rating/runtime and the poster fallback.
+        # Both are best-effort and run together.
+        blaze_url, tmdb = await asyncio.gather(
+            fetch_blaze_backdrop(info["title"], info["year"],
+                                 info["is_series"]),
+            fetch_tmdb_info(info["title"], info["year"],
+                            info["is_series"]),
+            return_exceptions=True)
+        if isinstance(blaze_url, Exception):
+            logger.warning("auto_post: BlazePosters failed: %s", blaze_url)
+            blaze_url = None
+        if isinstance(tmdb, Exception):
+            logger.warning("auto_post: TMDB failed: %s", tmdb)
+            tmdb = None
+        backdrop_url = blaze_url or (tmdb["backdrop_url"] if tmdb else None)
         caption = build_caption(info, tmdb, link)
 
         pending = {
