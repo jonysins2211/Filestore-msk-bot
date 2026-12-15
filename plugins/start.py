@@ -90,7 +90,7 @@ async def start_command(client: Client, message: Message):
                         "⚠️ 𝖲𝖾𝗌𝗌𝗂𝗈𝗇 𝖾𝗑𝗉𝗂𝗋𝖾𝖽. 𝖯𝗅𝖾𝖺𝗌𝖾 /start 𝖺𝗀𝖺𝗂𝗇."
                     )
                 elapsed = time.time() - token_issued_at
-                if elapsed < 80:
+                if elapsed < int(os.environ.get('VERIFY_MIN_SECONDS', '80')):
                     await db.update_verify_status(id, verify_token="", is_verified=False, verified_time=0, link="", token_issued_at=0)
                     return await message.reply(
                         "⚠️ <b>Bypass Detected</b>\n\n"
@@ -112,9 +112,9 @@ async def start_command(client: Client, message: Message):
             if not verify_status['is_verified'] and not is_premium:
                 token = ''.join(random.choices(rohit.ascii_letters + rohit.digits, k=10))
                 await db.update_verify_status(id, verify_token=token, link="", token_issued_at=time.time())
-                short_link = await get_shortlink(SHORTLINK_URL, SHORTLINK_API, f'https://telegram.me/{client.username}?start=verify_{token}')
-                # Mask the shortener link — hides real URL behind BASE_URL/r/{hash_id}
-                link = await create_masked_link(short_link)
+                # Direct tgminiads Mini App link by default (opens inside
+                # Telegram); VERIFY_MASKED_ENABLED=True restores /r/ masking.
+                link = await get_verify_link(SHORTLINK_URL, SHORTLINK_API, f'https://telegram.me/{client.username}?start=verify_{token}')
                 btn = [
                     [InlineKeyboardButton("• ᴠᴇʀɪꜰʏ ɴᴏᴡ •", url=link),
                      InlineKeyboardButton("⁉️ ʜᴏᴡ ᴛᴏ ᴠᴇʀɪꜰʏ ⁉️", url=TUT_VID)],

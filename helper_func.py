@@ -5,11 +5,16 @@ import base64
 import re
 import asyncio
 import time
+import os
+import json
+import secrets
+import string
+from urllib.parse import urlparse
+import aiohttp
 from pyrogram import filters
 from pyrogram.enums import ChatMemberStatus
 from config import *
 from pyrogram.errors.exceptions.bad_request_400 import UserNotParticipant
-from shortzy import Shortzy
 from pyrogram.errors import FloodWait
 from database.database import *
 
@@ -224,10 +229,121 @@ def get_exp_time(seconds):
 #
 
 
+def verify_masked_enabled():
+    """Masked /r/<hash> verify links hide the shortener behind a browser
+    redirect. That breaks Telegram Mini App ad links (tgminiads), which must
+    open directly inside Telegram, so masking is OFF by default now.
+    Set VERIFY_MASKED_ENABLED=True in hosting config to switch back."""
+    return os.environ.get("VERIFY_MASKED_ENABLED", "False").strip().lower() in (
+        "true", "yes", "1", "enable", "y",
+    )
+
+
+def _shortener_api_url(site):
+    """Normalize a configured shortener site to its /api endpoint.
+    Accepts 'app.tgminiads.com', 'https://app.tgminiads.com' or the full
+    'https://app.tgminiads.com/api' form."""
+    site = (site or "").strip().rstrip("/")
+    if not site:
+        raise ValueError("shortener site not configured")
+    if "://" not in site:
+        site = "https://" + site
+    parsed = urlparse(site)
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/api"):
+        path = path + "/api"
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+_SHORTLINK_KEYS = (
+    "shortenedUrl", "shortened_url", "short_url", "shortlink",
+    "short_link", "url", "link",
+)
+
+
+def parse_shortener_response(text):
+    """Extract the short/Mini-App link from a shortener API response.
+    Handles Adlinkfly-style JSON ({"status":"success","shortenedUrl":...}),
+    other JSON shapes ({url|link|shortlink|data:{...}}) and plain-text
+    URL responses. Raises ValueError on an error/unknown response."""
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("empty shortener response")
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        status = str(data.get("status", "")).lower()
+        if status in ("error", "failed", "fail"):
+            raise ValueError(str(data.get("message") or "shortener error"))
+        for key in _SHORTLINK_KEYS:
+            value = data.get(key)
+            if isinstance(value, str) and value.startswith(("http://", "https://")):
+                return value
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            for key in _SHORTLINK_KEYS:
+                value = nested.get(key)
+                if isinstance(value, str) and value.startswith(("http://", "https://")):
+                    return value
+        raise ValueError("no short link in shortener response")
+    if isinstance(data, str) and data.startswith(("http://", "https://")):
+        return data
+    match = re.search(r"https?://[^\s\"']+", text)
+    if match:
+        return match.group(0).rstrip(").,")
+    raise ValueError("no short link in shortener response")
+
+
+async def _fetch_shortlink(api, site, link, alias=""):
+    # tgminiads format: GET https://app.tgminiads.com/api?api=<KEY>&url=<dest>&alias=<alias>
+    # Other Adlinkfly-style shorteners take the same params plus format=json.
+    params = {"api": api, "url": link}
+    if alias:
+        params["alias"] = alias
+    if "tgminiads" not in site:
+        params["format"] = "json"
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(_shortener_api_url(site), params=params) as response:
+            body = (await response.text())[:8192]
+            if response.status >= 400:
+                raise ValueError(f"shortener HTTP {response.status}")
+            return parse_shortener_response(body)
+
+
+async def convert_shortlink(api, site, link):
+    if not api or not site:
+        raise ValueError("shortener api/site not configured")
+    # Unique alias per verify token so each Mini App link is distinct.
+    alias = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+    try:
+        return await _fetch_shortlink(api, site, link, alias=alias)
+    except Exception:
+        # Alias may be rejected (taken/invalid format): retry once without it.
+        return await _fetch_shortlink(api, site, link)
+
+
 async def get_shortlink(url, api, link):
-    shortzy = Shortzy(api_key=api, base_site=url)
-    link = await shortzy.convert(link)
-    return link
+    """Shorten the verify destination. On any shortener failure, fall back
+    to the direct bot deep link (no ad shown, verify still completes) and
+    never expose the API key in a user-visible URL."""
+    try:
+        return await convert_shortlink(api, url, link)
+    except Exception as e:
+        print(f"[Shortener Error] {type(e).__name__}: using direct verify link")
+        return link
+
+
+async def get_verify_link(url, api, link):
+    """Link for the Verify Now button. Direct mode (default): the tgminiads
+    Mini App link itself, opening inside Telegram with no /r/ browser hop.
+    VERIFY_MASKED_ENABLED=True restores the old masked /r/<hash> link."""
+    short_link = await get_shortlink(url, api, link)
+    if not verify_masked_enabled():
+        return short_link
+    return await create_masked_link(short_link)
 
 
 async def create_masked_link(target_url: str) -> str:
