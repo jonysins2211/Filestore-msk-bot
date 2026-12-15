@@ -596,6 +596,21 @@ _processing = set()  # pids with a tap in flight (double-tap guard)
 _last_hint_at = 0.0
 PENDING_TTL_S = 24 * 3600
 HINT_THROTTLE_S = 3600
+# Every await on the selection-tap path is bounded: an unbounded
+# Mongo / peer-resolve / photo-URL fetch used to leave the tap
+# hanging with no log line and no PM edit (Joe, 2026-12-15).
+DB_TIMEOUT_S = 10
+PERMISSION_TIMEOUT_S = 10
+POST_TIMEOUT_S = 50
+EDIT_TIMEOUT_S = 15
+
+
+async def _bounded(coro, timeout, label):
+    try:
+        return await asyncio.wait_for(coro, timeout)
+    except asyncio.TimeoutError:
+        logger.warning("auto_post: %s timed out after %ss", label, timeout)
+        raise
 
 
 def _coll(name):
@@ -614,7 +629,8 @@ async def _already_posted(range_key, channel_id):
     if coll is None:
         return False
     try:
-        return await coll.find_one({"_id": key}) is not None
+        return await _bounded(coll.find_one({"_id": key}),
+                              DB_TIMEOUT_S, "already-posted check") is not None
     except Exception:
         return False
 
@@ -625,9 +641,9 @@ async def _mark_posted(range_key, channel_id):
     coll = _coll("auto_posts")
     if coll is not None:
         try:
-            await coll.update_one({"_id": key},
-                                  {"$set": {"channel": channel_id}},
-                                  upsert=True)
+            await _bounded(coll.update_one(
+                {"_id": key}, {"$set": {"channel": channel_id}},
+                upsert=True), DB_TIMEOUT_S, "mark posted")
         except Exception as e:
             logger.warning("auto_post: could not record post %s: %s", key, e)
 
@@ -656,7 +672,8 @@ async def list_post_channels(client=None):
     coll = _coll("auto_post_channels")
     if coll is not None:
         try:
-            docs = await coll.find().to_list(length=None)
+            docs = await _bounded(coll.find().to_list(length=None),
+                                  DB_TIMEOUT_S, "channel list")
             channels = [{"id": d["_id"], "name": d.get("name") or str(d["_id"])}
                         for d in docs]
         except Exception as e:
@@ -669,6 +686,16 @@ async def list_post_channels(client=None):
         await add_post_channel(AUTO_POST_CHANNEL, name)
         channels = [{"id": AUTO_POST_CHANNEL,
                      "name": name or str(AUTO_POST_CHANNEL)}]
+    # Raw-ID button labels mean the title fetch failed when the
+    # channel was added (peer unknown then). Retry now that the
+    # bot may be admin; Bot API getChat works by numeric ID.
+    if client is not None:
+        for ch in channels:
+            if ch["name"] == str(ch["id"]):
+                title = await _fetch_channel_title(client, ch["id"])
+                if title:
+                    ch["name"] = title
+                    await add_post_channel(ch["id"], title)
     return channels
 
 
@@ -678,8 +705,9 @@ async def add_post_channel(channel_id, name=None):
     coll = _coll("auto_post_channels")
     if coll is not None:
         try:
-            await coll.update_one({"_id": channel_id},
-                                  {"$set": {"name": name}}, upsert=True)
+            await _bounded(coll.update_one(
+                {"_id": channel_id}, {"$set": {"name": name}},
+                upsert=True), DB_TIMEOUT_S, "channel save")
         except Exception as e:
             logger.warning("auto_post: channel save failed: %s", e)
     return {"id": channel_id, "name": name}
@@ -690,31 +718,62 @@ async def del_post_channel(channel_id):
     coll = _coll("auto_post_channels")
     if coll is not None:
         try:
-            res = await coll.delete_one({"_id": channel_id})
+            res = await _bounded(coll.delete_one({"_id": channel_id}),
+                                 DB_TIMEOUT_S, "channel delete")
             existed = existed or bool(getattr(res, "deleted_count", 0))
         except Exception as e:
             logger.warning("auto_post: channel delete failed: %s", e)
     return existed
 
 
-async def _fetch_channel_title(client, channel_id):
-    if client is None:
+async def _botapi_call(method, payload, timeout=10):
+    """Bot API call by numeric chat ID (works even when pyrofork
+    has no cached peer for the channel). Returns result or None;
+    never logs the token."""
+    if not TG_BOT_TOKEN:
         return None
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}"
     try:
-        chat = await client.get_chat(channel_id)
-        return getattr(chat, "title", None) or getattr(chat, "first_name", None)
-    except Exception:
-        return None
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            async with session.post(url, json=payload) as resp:
+                data = await resp.json()
+        if data.get("ok"):
+            return data.get("result")
+        logger.warning("auto_post: Bot API %s failed: %s",
+                       method, data.get("description"))
+    except Exception as e:
+        logger.warning("auto_post: Bot API %s error: %s", method, e)
+    return None
+
+
+async def _fetch_channel_title(client, channel_id):
+    if client is not None:
+        try:
+            chat = await _bounded(client.get_chat(channel_id),
+                                  PERMISSION_TIMEOUT_S, "get_chat")
+            title = (getattr(chat, "title", None)
+                     or getattr(chat, "first_name", None))
+            if title:
+                return title
+        except Exception:
+            pass
+    result = await _botapi_call("getChat", {"chat_id": channel_id})
+    if result:
+        return result.get("title") or result.get("first_name")
+    return None
 
 
 async def _bot_can_post(client, channel_id):
     """True/False/None(unknown). Bot must be admin with post
     permission in the channel."""
     try:
-        me = await client.get_me()
-        member = await client.get_chat_member(channel_id, me.id)
+        me = await _bounded(client.get_me(), PERMISSION_TIMEOUT_S,
+                            "get_me")
+        member = await _bounded(client.get_chat_member(channel_id, me.id),
+                                PERMISSION_TIMEOUT_S, "get_chat_member")
         status = str(getattr(member, "status", "")).lower()
-        if "owner" in status:
+        if "owner" in status or "creator" in status:
             return True
         if "admin" not in status:
             return False
@@ -722,7 +781,24 @@ async def _bot_can_post(client, channel_id):
         can = getattr(priv, "can_post_messages", None)
         return True if can is None else bool(can)
     except Exception:
-        return None
+        pass
+    # Pyrofork peer unknown is common for channels the bot was
+    # added to but never saw an update from; Bot API by numeric
+    # ID still answers. Bot ID is the token prefix (not logged).
+    bot_id = str(TG_BOT_TOKEN).split(":", 1)[0]
+    if bot_id.isdigit():
+        result = await _botapi_call(
+            "getChatMember",
+            {"chat_id": channel_id, "user_id": int(bot_id)})
+        if result:
+            status = str(result.get("status", "")).lower()
+            if status in ("creator",):
+                return True
+            if status != "administrator":
+                return False
+            can = result.get("can_post_messages")
+            return True if can is None else bool(can)
+    return None
 
 
 # ------------------------------------------------------------------
@@ -738,8 +814,9 @@ async def _save_pending(doc):
     coll = _coll("auto_post_pending")
     if coll is not None:
         try:
-            await coll.update_one({"_id": doc["_id"]},
-                                  {"$set": doc}, upsert=True)
+            await _bounded(coll.update_one(
+                {"_id": doc["_id"]}, {"$set": doc}, upsert=True),
+                DB_TIMEOUT_S, "pending save")
         except Exception as e:
             logger.warning("auto_post: pending save failed: %s", e)
 
@@ -748,7 +825,8 @@ async def _load_pending(pid):
     coll = _coll("auto_post_pending")
     if coll is not None:
         try:
-            doc = await coll.find_one({"_id": pid})
+            doc = await _bounded(coll.find_one({"_id": pid}),
+                                 DB_TIMEOUT_S, "pending load")
             if doc:
                 return doc
         except Exception:
@@ -761,7 +839,8 @@ async def _delete_pending(pid):
     coll = _coll("auto_post_pending")
     if coll is not None:
         try:
-            await coll.delete_one({"_id": pid})
+            await _bounded(coll.delete_one({"_id": pid}),
+                           DB_TIMEOUT_S, "pending delete")
         except Exception:
             pass
 
@@ -775,6 +854,10 @@ async def _send_with_floodwait_retry(coro_factory):
         return await coro_factory()
     except FloodWait as e:
         wait = int(getattr(e, "value", 5)) + 2
+        if wait > 30:
+            logger.warning("auto_post: FloodWait %ss too long, giving up",
+                           wait)
+            raise
         logger.warning("auto_post: FloodWait %ss, retrying once", wait)
         await asyncio.sleep(wait)
         return await coro_factory()
@@ -819,36 +902,54 @@ async def _send_post_botapi(channel_id, caption, backdrop_url, link):
 async def _send_post(client, channel_id, caption, backdrop_url, link):
     if TG_BOT_TOKEN:
         try:
+            logger.info("auto_post: posting to %s via Bot API", channel_id)
             return await _send_post_botapi(channel_id, caption,
                                            backdrop_url, link)
         except Exception as e:
             logger.warning("auto_post: Bot API post failed (%s), "
                            "falling back to pyrofork (default colour)", e)
+    logger.info("auto_post: posting to %s via pyrofork", channel_id)
     if backdrop_url:
-        return await _send_with_floodwait_retry(lambda: client.send_photo(
-            channel_id, photo=backdrop_url, caption=caption,
-            reply_markup=_post_markup(link),
-            parse_mode=ParseMode.HTML))
-    return await _send_with_floodwait_retry(lambda: client.send_message(
-        channel_id, caption, reply_markup=_post_markup(link),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True))
+        # Bounded: pyrofork downloads the photo URL itself and a
+        # slow CDN / unknown peer must not hang the tap forever.
+        return await _bounded(_send_with_floodwait_retry(
+            lambda: client.send_photo(
+                channel_id, photo=backdrop_url, caption=caption,
+                reply_markup=_post_markup(link),
+                parse_mode=ParseMode.HTML)),
+            30, "pyrofork send_photo")
+    return await _bounded(_send_with_floodwait_retry(
+        lambda: client.send_message(
+            channel_id, caption, reply_markup=_post_markup(link),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True)),
+        30, "pyrofork send_message")
 
 
 async def _post_to_channel(client, pending, channel_id):
     """Returns (ok, detail). Duplicate guard per batch+channel."""
     range_key = pending["range_key"]
     if await _already_posted(range_key, channel_id):
+        logger.info("auto_post: %s already posted to %s",
+                    range_key, channel_id)
         return False, "already posted"
+    can = await _bot_can_post(client, channel_id)
+    if can is False:
+        logger.warning("auto_post: bot cannot post to %s "
+                       "(not admin / no post permission)", channel_id)
+        return False, ("bot aa channel lo admin/post permission ledu, "
+                       "bot ni admin chesi malli tap cheyyi")
     try:
-        sent = await _send_post(client, channel_id,
-                                ensure_clickable_caption(
-                                    pending["caption"], pending["link"]),
-                                pending.get("backdrop_url"), pending["link"])
+        sent = await _bounded(_send_post(
+            client, channel_id,
+            ensure_clickable_caption(pending["caption"], pending["link"]),
+            pending.get("backdrop_url"), pending["link"]),
+            POST_TIMEOUT_S, f"post to {channel_id}")
     except Exception as e:
         logger.exception("auto_post: post to %s failed (bot admin with "
                          "post permission?): %s", channel_id, e)
-        return False, str(e)
+        return False, f"{type(e).__name__}: {e}".strip(": ")[:300]
+    logger.info("auto_post: posted %s to %s", range_key, channel_id)
     await _mark_posted(range_key, channel_id)
     post_link = getattr(sent, "link", None)
     if not post_link and str(channel_id).startswith("-100") \
@@ -986,84 +1087,141 @@ async def _is_admin_user(user_id):
         return True
     try:
         from database.database import db
-        return await db.admin_exist(user_id)
+        return await _bounded(db.admin_exist(user_id), 5, "admin check")
     except Exception:
         return False
 
 
-async def _edit_pm(message, text):
+async def _edit_pm(message, text, markup=None):
     try:
         if getattr(message, "photo", None):
-            await message.edit_caption(text, reply_markup=None)
+            await _bounded(message.edit_caption(text, reply_markup=markup),
+                           EDIT_TIMEOUT_S, "PM edit")
         else:
-            await message.edit_text(text, reply_markup=None,
-                                    disable_web_page_preview=True)
+            await _bounded(message.edit_text(
+                text, reply_markup=markup,
+                disable_web_page_preview=True),
+                EDIT_TIMEOUT_S, "PM edit")
     except Exception as e:
         logger.warning("auto_post: PM edit failed: %s", e)
 
 
-@Bot.on_callback_query(filters.regex(r"^apost:"))
+async def _answer(callback, text, show_alert=False):
+    """Answer a tap; a failed answer (expired query id) must
+    never kill the handler or leave it silent in logs."""
+    try:
+        await _bounded(callback.answer(text, show_alert=show_alert),
+                       EDIT_TIMEOUT_S, "callback answer")
+    except Exception as e:
+        logger.warning("auto_post: callback answer failed: %s", e)
+
+
+# group=-1 is load-bearing: plugins/cbb.py registers a catch-all
+# @Bot.on_callback_query() with no filter in the default group 0.
+# Pyrogram runs at most one handler per group for an update, so
+# this handler must run in an earlier group or the catch-all can
+# swallow apost: taps silently (no answer, no log, stuck PM --
+# Joe 2026-12-15). Same reason the commands below use group=-1.
+@Bot.on_callback_query(filters.regex(r"^apost:"), group=-1)
 async def autopost_callback(client, callback):
-    try:
-        _, pid, action = callback.data.split(":", 2)
-    except Exception:
-        return
+    data = getattr(callback, "data", "") or ""
     user_id = getattr(getattr(callback, "from_user", None), "id", None)
-    if not await _is_admin_user(user_id):
-        await callback.answer("Admins only.", show_alert=True)
-        return
-    if pid in _processing:
-        await callback.answer("Posting… wait cheyyi.")
-        return
-    pending = await _load_pending(pid)
-    if not pending:
-        await callback.answer("Ee selection expired / already done.",
-                              show_alert=True)
-        return
-    if pending.get("expires_at", 0) <= time.time():
-        await _delete_pending(pid)
-        await callback.answer("Selection expired (24h).", show_alert=True)
-        await _edit_pm(callback.message,
-                       f"⌛ Expired: {html.escape(pending.get('title',''))}")
-        return
-
-    if action == "cancel":
-        await _delete_pending(pid)
-        await callback.answer("Cancelled.")
-        await _edit_pm(callback.message,
-                       f"❌ Cancelled: {html.escape(pending.get('title',''))}")
-        return
-
-    _processing.add(pid)
+    logger.info("auto_post: selection tap data=%r user=%s", data, user_id)
     try:
-        channels = await list_post_channels(client)
-        by_id = {c["id"]: c for c in channels}
-        if action == "all":
-            targets = channels
-        else:
-            cid = valid_channel_id(action)
-            targets = [by_id[cid]] if cid in by_id else []
-        if not targets:
-            await callback.answer("Channel list lo ledu, malli add cheyyi.",
-                                  show_alert=True)
+        try:
+            _, pid, action = data.split(":", 2)
+        except Exception:
+            logger.warning("auto_post: bad selection data %r", data)
+            await _answer(callback, "Bad selection, malli try cheyyi.",
+                          show_alert=True)
             return
-        await callback.answer("Posting…")
-        results = []
-        for ch in targets:
-            ok, detail = await _post_to_channel(client, pending, ch["id"])
-            if ok:
-                results.append(f"✅ {html.escape(ch['name'])}"
-                               + (f"\n{detail}" if detail else ""))
+        if not await _is_admin_user(user_id):
+            logger.warning("auto_post: non-admin tap user=%s", user_id)
+            await _answer(callback, "Admins only.", show_alert=True)
+            return
+        if pid in _processing:
+            logger.info("auto_post: tap already processing pid=%s", pid)
+            await _answer(callback, "Posting… wait cheyyi.")
+            return
+        pending = await _load_pending(pid)
+        if not pending:
+            logger.warning("auto_post: pending not found pid=%s", pid)
+            await _answer(callback, "Ee selection expired / already done.",
+                          show_alert=True)
+            return
+        if pending.get("expires_at", 0) <= time.time():
+            await _delete_pending(pid)
+            await _answer(callback, "Selection expired (24h).",
+                          show_alert=True)
+            await _edit_pm(callback.message,
+                           f"⌛ Expired: {html.escape(pending.get('title',''))}")
+            return
+        if action == "cancel":
+            await _delete_pending(pid)
+            await _answer(callback, "Cancelled.")
+            await _edit_pm(callback.message,
+                           f"❌ Cancelled: {html.escape(pending.get('title',''))}")
+            return
+
+        _processing.add(pid)
+        try:
+            channels = await list_post_channels(client)
+            by_id = {c["id"]: c for c in channels}
+            if action == "all":
+                targets = channels
             else:
-                results.append(f"❌ {html.escape(ch['name'])}: "
-                               f"{html.escape(str(detail))}")
-        await _delete_pending(pid)
-        await _edit_pm(
-            callback.message,
-            f"📢 <b>{html.escape(pending.get('title',''))}</b>\n"
-            + "\n".join(results))
-    finally:
-        _processing.discard(pid)
+                cid = valid_channel_id(action)
+                targets = [by_id[cid]] if cid in by_id else []
+            if not targets:
+                logger.warning("auto_post: target channel %r not in "
+                               "list %s", action, list(by_id))
+                await _answer(callback,
+                              "Channel list lo ledu, malli add cheyyi.",
+                              show_alert=True)
+                return
+            await _answer(callback, "Posting…")
+            results, failures = [], 0
+            for ch in targets:
+                ok, detail = await _post_to_channel(client, pending,
+                                                    ch["id"])
+                if ok or detail == "already posted":
+                    results.append(f"✅ {html.escape(ch['name'])}"
+                                   + (f"\n{detail}" if ok and detail else ""))
+                else:
+                    failures += 1
+                    results.append(f"❌ {html.escape(ch['name'])}: "
+                                   f"{html.escape(str(detail))}")
+            title = html.escape(pending.get('title', ''))
+            if failures:
+                # Keep the pending selection and restore buttons so
+                # Joe can fix the cause (e.g. bot admin) and retry;
+                # duplicate guard stops re-posting successes.
+                logger.warning("auto_post: %d/%d channel posts failed "
+                               "pid=%s, pending kept for retry",
+                               failures, len(targets), pid)
+                await _edit_pm(
+                    callback.message,
+                    pending.get("caption", f"📢 <b>{title}</b>")
+                    + "\n\n" + "\n".join(results)
+                    + "\n\nMalli try cheyyadaniki channel select cheyyi:",
+                    markup=_selection_markup(pid, channels))
+            else:
+                await _delete_pending(pid)
+                await _edit_pm(callback.message,
+                               f"📢 <b>{title}</b>\n" + "\n".join(results))
+        finally:
+            _processing.discard(pid)
+    except Exception as e:
+        logger.exception("auto_post: selection tap failed data=%r: %s",
+                         data, e)
+        await _answer(callback, f"Post fail ayyindhi: {e}",
+                      show_alert=True)
+        try:
+            await _edit_pm(callback.message,
+                           f"❌ Post fail ayyindhi: {html.escape(str(e))}\n"
+                           "Malli tap cheyyi, leda logs chudu.")
+        except Exception:
+            pass
 
 
 @Bot.on_message(
