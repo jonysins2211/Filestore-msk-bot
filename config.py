@@ -40,8 +40,8 @@ START_PIC = os.environ.get("START_PIC", "https://i.ibb.co/hxYHF30b/photo-2026-03
 FORCE_PIC = os.environ.get("FORCE_PIC", "https://i.ibb.co/B285sHH0/photo-2026-03-15-18-03-00-7617544491422973988.jpg")
 
 #--------------------------------------------
-SHORTLINK_URL = os.environ.get("SHORTLINK_URL", "urllinkshort.in")
-SHORTLINK_API = os.environ.get("SHORTLINK_API", "e59d2744661a2cc1aaeef04b42611a42117e3988")
+SHORTLINK_URL = os.environ.get("SHORTLINK_URL", "short-pay.in")
+SHORTLINK_API = os.environ.get("SHORTLINK_API", "99c3f2e5158dc41e7d827d44e97085ac43557bc1")
 VERIFY_EXPIRE = int(os.environ.get('VERIFY_EXPIRE', 43200)) # Add time in seconds
 
 # Shortener link masking — set to your deployed app URL
