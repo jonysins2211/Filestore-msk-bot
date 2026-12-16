@@ -231,10 +231,10 @@ def get_exp_time(seconds):
 
 def verify_masked_enabled():
     """Masked /r/<hash> verify links hide the shortener behind a browser
-    redirect. That breaks Telegram Mini App ad links (tgminiads), which must
-    open directly inside Telegram, so masking is OFF by default now.
-    Set VERIFY_MASKED_ENABLED=True in hosting config to switch back."""
-    return os.environ.get("VERIFY_MASKED_ENABLED", "False").strip().lower() in (
+    redirect, as before tgminiads, so masking is ON by default.
+    Set VERIFY_MASKED_ENABLED=False in hosting config for the direct
+    tgminiads Mini App link (opens inside Telegram, no /r/ hop)."""
+    return os.environ.get("VERIFY_MASKED_ENABLED", "True").strip().lower() in (
         "true", "yes", "1", "enable", "y",
     )
 
@@ -337,9 +337,10 @@ async def get_shortlink(url, api, link):
 
 
 async def get_verify_link(url, api, link):
-    """Link for the Verify Now button. Direct mode (default): the tgminiads
-    Mini App link itself, opening inside Telegram with no /r/ browser hop.
-    VERIFY_MASKED_ENABLED=True restores the old masked /r/<hash> link."""
+    """Link for the Verify Now button. Masked mode (default): the shortener
+    link hidden behind the old /r/<hash> browser redirect.
+    VERIFY_MASKED_ENABLED=False returns the tgminiads Mini App link itself,
+    opening inside Telegram with no /r/ browser hop."""
     short_link = await get_shortlink(url, api, link)
     if not verify_masked_enabled():
         return short_link
