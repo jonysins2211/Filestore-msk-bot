@@ -62,6 +62,12 @@ async def cb_handler(client: Bot, query: CallbackQuery):
 
 
     elif data == "premium":
+        # Old messages still carry this callback button. When the Pay-bot
+        # is configured, open it directly instead of the QR/admin message.
+        buy_url = premium_buy_url()
+        if buy_url:
+            await query.answer(url=buy_url)
+            return
         await query.message.delete()
         await client.send_photo(
             chat_id=query.message.chat.id,

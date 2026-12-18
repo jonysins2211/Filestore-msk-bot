@@ -109,6 +109,29 @@ OWNER_TAG = os.environ.get("OWNER_TAG", "Mladminbot")
 UPI_ID = os.environ.get("UPI_ID", "movieloverz11220@okaxis")
 QR_PIC = os.environ.get("QR_PIC", "https://i.ibb.co/WWwXpXCF/photo-2026-03-15-08-31-55-7617397324368576532.jpg")
 SCREENSHOT_URL = os.environ.get("SCREENSHOT_URL", f"t.me/mladminbot")
+# Pay-bot username (without @). When set, "Buy Premium" opens the Pay-bot
+# directly (https://t.me/<username>?start=premium_ml_files) instead of
+# showing the QR/admin message below. Empty = old QR/admin flow.
+# PAYBOT_USERNAME is accepted as an alias for PAYMENT_BOT_USERNAME.
+_payment_bot_username = (
+    os.environ.get("PAYMENT_BOT_USERNAME")
+    or os.environ.get("PAYBOT_USERNAME")
+    or ""
+).strip()
+if "t.me/" in _payment_bot_username:
+    _payment_bot_username = _payment_bot_username.rsplit("t.me/", 1)[-1]
+PAYMENT_BOT_USERNAME = (
+    _payment_bot_username.strip("/").lstrip("@").split("?")[0].split("/")[0]
+)
+
+
+def premium_buy_url():
+    """Direct Pay-bot deep link for buying ML Files premium, or '' if unset."""
+    if not PAYMENT_BOT_USERNAME:
+        return ""
+    return f"https://t.me/{PAYMENT_BOT_USERNAME}?start=premium_ml_files"
+
+
 #--------------------------------------------
 #Time and its price
 #7 Days
