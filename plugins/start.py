@@ -170,20 +170,29 @@ async def start_command(client: Client, message: Message):
 
         codeflix_msgs = []
         for msg in messages:
-            caption = (CUSTOM_CAPTION.format(previouscaption="" if not msg.caption else msg.caption.html, 
-                                             filename=msg.document.file_name) if bool(CUSTOM_CAPTION) and bool(msg.document)
-                       else ("" if not msg.caption else msg.caption.html))
-
+            if msg is None or getattr(msg, "empty", None):
+                continue  # deleted message inside the range
             reply_markup = msg.reply_markup if DISABLE_CHANNEL_BUTTON else None
-
+            # Plain text in the batch (title/notes): copy as-is so
+            # formatting/entities survive; caption= only suits media
+            # and can make Telegram reject a text copy.
+            is_text = bool(getattr(msg, "text", None)) and not getattr(msg, "media", None)
+            if is_text:
+                copy_kwargs = dict(reply_markup=reply_markup,
+                                   protect_content=PROTECT_CONTENT)
+            else:
+                caption = (CUSTOM_CAPTION.format(previouscaption="" if not msg.caption else msg.caption.html,
+                                                 filename=msg.document.file_name) if bool(CUSTOM_CAPTION) and bool(msg.document)
+                           else ("" if not msg.caption else msg.caption.html))
+                copy_kwargs = dict(caption=caption, parse_mode=ParseMode.HTML,
+                                   reply_markup=reply_markup,
+                                   protect_content=PROTECT_CONTENT)
             try:
-                copied_msg = await msg.copy(chat_id=message.from_user.id, caption=caption, parse_mode=ParseMode.HTML, 
-                                            reply_markup=reply_markup, protect_content=PROTECT_CONTENT)
+                copied_msg = await msg.copy(chat_id=message.from_user.id, **copy_kwargs)
                 codeflix_msgs.append(copied_msg)
             except FloodWait as e:
                 await asyncio.sleep(e.x)
-                copied_msg = await msg.copy(chat_id=message.from_user.id, caption=caption, parse_mode=ParseMode.HTML, 
-                                            reply_markup=reply_markup, protect_content=PROTECT_CONTENT)
+                copied_msg = await msg.copy(chat_id=message.from_user.id, **copy_kwargs)
                 codeflix_msgs.append(copied_msg)
             except Exception as e:
                 print(f"Failed to send message: {e}")

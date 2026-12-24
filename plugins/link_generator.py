@@ -5,9 +5,36 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from bot import Bot
 from pyrogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
 from asyncio import TimeoutError
+from functools import wraps
 from helper_func import encode, get_message_id, admin
 
+
+def link_flow(func):
+    """Mark admin as inside /batch, /genlink or /custom_batch.
+
+    channel_post.py copies every private admin message to the DB
+    channel and replies with a single-file link. Without this mark it
+    also catches the answers to client.ask() below (the first DB post
+    link/forward), so /batch produced a single link instead of asking
+    for the last message and making a batch link.
+    """
+    @wraps(func)
+    async def wrapper(client, message):
+        users = getattr(client, "_link_flow_users", None)
+        if users is None:
+            users = client._link_flow_users = {}
+        user_id = message.from_user.id
+        users[user_id] = users.get(user_id, 0) + 1
+        try:
+            return await func(client, message)
+        finally:
+            users[user_id] -= 1
+            if users[user_id] <= 0:
+                users.pop(user_id, None)
+    return wrapper
+
 @Bot.on_message(filters.private & admin & filters.command('batch'))
+@link_flow
 async def batch(client: Client, message: Message):
     while True:
         try:
@@ -42,6 +69,7 @@ async def batch(client: Client, message: Message):
 
 
 @Bot.on_message(filters.private & admin & filters.command('genlink'))
+@link_flow
 async def link_generator(client: Client, message: Message):
     while True:
         try:
@@ -62,6 +90,7 @@ async def link_generator(client: Client, message: Message):
 
 
 @Bot.on_message(filters.private & admin & filters.command("custom_batch"))
+@link_flow
 async def custom_batch(client: Client, message: Message):
     collected = []
     STOP_KEYBOARD = ReplyKeyboardMarkup([["STOP"]], resize_keyboard=True)

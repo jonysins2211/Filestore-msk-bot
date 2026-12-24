@@ -3,7 +3,10 @@
 # one batch link is posted in the same channel. A sticker/animation/
 # photo banner posted right after the files joins the pending group
 # (extends the range, resets the timer) so delivery includes it, but
-# never starts a batch on its own. Only groups with 2+ files post a
+# never starts a batch on its own. Plain text messages also join the
+# group (title text before the files, notes between/after them) and
+# are delivered in order with the files; text alone never posts a
+# link. Only groups with 2+ files post a
 # link; a single file (even with a banner) posts nothing -- Joe
 # creates single-file links manually in the bot.
 # Bot-copied files (from PM /batch, /custom_batch, channel_post) are
@@ -33,8 +36,9 @@ class AutoBatcher:
     """Groups message IDs per channel; closes a group after `timeout`
     seconds with no new item, then calls
     on_batch(chat_id, ids, file_count). Files (document/video/audio)
-    start a group; banners (sticker/animation/photo) only join a
-    group that is already pending."""
+    and text start a group; banners (sticker/animation/photo) only
+    join a group that is already pending. Only files count towards
+    MIN_FILES, so text/banner-only groups post nothing."""
 
     def __init__(self, timeout, on_batch):
         self.timeout = timeout
@@ -42,8 +46,10 @@ class AutoBatcher:
         self._pending = {}  # chat_id -> [(message_id, is_file), ...]
         self._timers = {}   # chat_id -> asyncio.Task
 
-    def add(self, chat_id, message_id, is_file=True):
-        if not is_file and chat_id not in self._pending:
+    def add(self, chat_id, message_id, is_file=True, starts_group=None):
+        if starts_group is None:
+            starts_group = is_file
+        if not starts_group and chat_id not in self._pending:
             return False  # banner alone never starts a batch
         self._pending.setdefault(chat_id, []).append((message_id, is_file))
         old = self._timers.get(chat_id)
@@ -137,13 +143,20 @@ async def auto_batch_channel_post(client: Client, message: Message):
     if _is_bot_post(message):
         return
     # Files start/extend a group; sticker/animation/photo banners
-    # only join a pending group (see AutoBatcher.add).
+    # only join a pending group (see AutoBatcher.add). Plain text
+    # (title before files, notes between/after) starts/joins too,
+    # so the range covers it and delivery sends it in order; text
+    # never counts as a file for the 2+ minimum.
     is_file = bool(
         getattr(message, "document", None)
         or getattr(message, "video", None)
         or getattr(message, "audio", None)
     )
-    _batcher_for(client).add(message.chat.id, message.id, is_file=is_file)
+    is_text = bool(getattr(message, "text", None)) and not is_file
+    _batcher_for(client).add(
+        message.chat.id, message.id, is_file=is_file,
+        starts_group=is_file or is_text,
+    )
 
 
 @Bot.on_message(
