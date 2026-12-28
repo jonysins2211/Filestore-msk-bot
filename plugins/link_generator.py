@@ -33,14 +33,33 @@ def link_flow(func):
                 users.pop(user_id, None)
     return wrapper
 
+
+def _exclude_message(message_id):
+    """Filter out one already-seen Telegram message by its message id.
+
+    pyromod can deliver the answer to the first client.ask() again to
+    the second ask() registered while that same update is still being
+    dispatched, so /batch took the first DB link as the last link too
+    and generated a first==last range before the admin could send the
+    real last link. Excluding the previous message id stops the
+    replay; sending the same DB link again as a new message (new id)
+    still works for a one-post batch.
+    """
+    return filters.create(
+        lambda _, __, message, mid=message_id: getattr(message, "id", None) != mid
+    )
+
+
 @Bot.on_message(filters.private & admin & filters.command('batch'))
 @link_flow
 async def batch(client: Client, message: Message):
     while True:
         try:
-            first_message = await client.ask(text = "Forward the First Message from DB Channel (with Quotes)..\n\nor Send the DB Channel Post Link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)), timeout=60)
+            first_message = await client.ask(text = "Forward the First Message from DB Channel (with Quotes)..\n\nor Send the DB Channel Post Link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)) & _exclude_message(message.id), timeout=60)
         except:
             return
+        if first_message.id == message.id:
+            continue
         f_msg_id = await get_message_id(client, first_message)
         if f_msg_id:
             break
@@ -50,9 +69,11 @@ async def batch(client: Client, message: Message):
 
     while True:
         try:
-            second_message = await client.ask(text = "Forward the Last Message from DB Channel (with Quotes)..\nor Send the DB Channel Post link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)), timeout=60)
+            second_message = await client.ask(text = "Forward the Last Message from DB Channel (with Quotes)..\nor Send the DB Channel Post link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)) & _exclude_message(first_message.id), timeout=60)
         except:
             return
+        if second_message.id in (message.id, first_message.id):
+            continue
         s_msg_id = await get_message_id(client, second_message)
         if s_msg_id:
             break
@@ -73,9 +94,11 @@ async def batch(client: Client, message: Message):
 async def link_generator(client: Client, message: Message):
     while True:
         try:
-            channel_message = await client.ask(text = "Forward Message from the DB Channel (with Quotes)..\nor Send the DB Channel Post link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)), timeout=60)
+            channel_message = await client.ask(text = "Forward Message from the DB Channel (with Quotes)..\nor Send the DB Channel Post link", chat_id = message.from_user.id, filters=(filters.forwarded | (filters.text & ~filters.forwarded)) & _exclude_message(message.id), timeout=60)
         except:
             return
+        if channel_message.id == message.id:
+            continue
         msg_id = await get_message_id(client, channel_message)
         if msg_id:
             break
@@ -97,15 +120,21 @@ async def custom_batch(client: Client, message: Message):
 
     await message.reply("Send all messages you want to include in batch.\n\nPress STOP when you're done.", reply_markup=STOP_KEYBOARD)
 
+    previous_id = message.id
     while True:
         try:
             user_msg = await client.ask(
                 chat_id=message.chat.id,
                 text="Waiting for files/messages...\nPress STOP to finish.",
+                filters=_exclude_message(previous_id),
                 timeout=60
             )
         except asyncio.TimeoutError:
             break
+
+        if user_msg.id == previous_id:
+            continue
+        previous_id = user_msg.id
 
         if user_msg.text and user_msg.text.strip().upper() == "STOP":
             break
