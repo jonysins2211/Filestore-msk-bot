@@ -141,6 +141,59 @@ PRICE2 = os.environ.get("PRICE2", "50 rs")
 
 #===================(END)========================#
 
+#================(DIRECT PREMIUM PAYMENT)================#
+# FamGateway auto payment inside this bot. The API key is set by the
+# owner in hosting config only -- never in code, chat or logs.
+# FAMGATEWAY_ENABLED=false (default) keeps the manual QR/screenshot
+# flow. Set it true only after FAMGATEWAY_API_KEY is set in hosting.
+FAMGATEWAY_API_KEY = os.environ.get("FAMGATEWAY_API_KEY", "").strip()
+FAMGATEWAY_ENABLED = os.environ.get("FAMGATEWAY_ENABLED", "false").lower() in (
+    "true", "1", "yes",
+)
+# Public base URL of this bot app (webhook target). BASE_URL above is
+# already used for shortener masking; PUBLIC_URL can override it.
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or BASE_URL or "").strip()
+# Colorful Premium banner image shown on the /plan screen. Host the
+# image anywhere and set its direct URL here; empty = text screen.
+PREMIUM_BANNER_URL = os.environ.get("PREMIUM_BANNER_URL", "").strip()
+PREMIUM_INFO_URL = os.environ.get("PREMIUM_INFO_URL", "").strip()
+PREMIUM_SUPPORT_URL = os.environ.get(
+    "PREMIUM_SUPPORT_URL", f"https://t.me/{OWNER_TAG}"
+).strip()
+
+# ML Files premium plans (existing prices -- do not change casually).
+# key: (label, days, amount_inr, most_popular)
+PREMIUM_PLANS = {
+    "1m": ("1 Month", 30, 25, False),
+    "2m": ("2 Months", 60, 50, False),
+    "3m": ("3 Months", 90, 75, False),
+    "6m": ("6 Months", 180, 150, True),
+    "1y": ("1 Year", 365, 300, False),
+}
+
+# ML Files channels sent after premium activation. The bot must be
+# admin with invite permission in each. Override as comma-separated
+# "channel_id:Name" pairs in ML_FILES_CHANNELS if they ever change.
+def _parse_ml_channels(raw):
+    channels = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        cid, _, name = part.partition(":")
+        try:
+            channels.append((int(cid.strip()), name.strip() or "Channel"))
+        except ValueError:
+            continue
+    return channels
+
+
+ML_FILES_CHANNELS = _parse_ml_channels(os.environ.get("ML_FILES_CHANNELS")) or [
+    (-1002549330105, "OTT Møvies & Web sëries"),
+    (-1001956943433, "Telugu Dubbed Movies"),
+    (-1002526251252, "Häll Prints"),
+]
+
 LOG_FILE_NAME = "filesharingbot.txt"
 
 logging.basicConfig(

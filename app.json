@@ -54,6 +54,31 @@
       "description": "Protect contents from getting forwarded",
       "value": "False",
       "required": false
+    },
+    "FAMGATEWAY_API_KEY": {
+      "description": "FamGateway API key for direct premium payment (set in hosting only)",
+      "value": "",
+      "required": false
+    },
+    "FAMGATEWAY_ENABLED": {
+      "description": "true = FamGateway auto payment, false = manual QR/screenshot flow",
+      "value": "false",
+      "required": false
+    },
+    "PREMIUM_BANNER_URL": {
+      "description": "Direct image URL for the Premium banner on /plan screen",
+      "value": "",
+      "required": false
+    },
+    "PUBLIC_URL": {
+      "description": "Public base URL of this app, used for FamGateway webhook",
+      "value": "",
+      "required": false
+    },
+    "ML_FILES_CHANNELS": {
+      "description": "Optional override: comma-separated channel_id:Name pairs sent after premium activation",
+      "value": "",
+      "required": false
     }
   },
   "buildpacks": [

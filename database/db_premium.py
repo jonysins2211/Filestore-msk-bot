@@ -151,3 +151,32 @@ async def check_user_plan(user_id):
             return "Your premium plan has expired."
     else:
         return "You do not have a premium plan."
+
+
+# Extend premium by days: adds to the current expiry when the user is
+# still premium, otherwise starts from now. Used by auto payment
+# activation so renewing early never loses remaining days.
+async def extend_premium_days(user_id, days):
+    ist = timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    base = now
+    user = await collection.find_one({"user_id": user_id})
+    if user and user.get("expiration_timestamp"):
+        try:
+            current = datetime.fromisoformat(
+                user["expiration_timestamp"]
+            ).astimezone(ist)
+            if current > now:
+                base = current
+        except Exception:
+            pass
+    expiration_time = base + timedelta(days=days)
+    await collection.update_one(
+        {"user_id": user_id},
+        {"$set": {
+            "user_id": user_id,
+            "expiration_timestamp": expiration_time.isoformat(),
+        }},
+        upsert=True,
+    )
+    return expiration_time

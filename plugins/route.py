@@ -181,6 +181,15 @@ async def root_route_handler(request):
     return web.json_response("Codeflix FileStore")
 
 
+@routes.post("/famgateway/webhook")
+async def famgateway_webhook(request):
+    # Signature verify + automatic premium activation live in
+    # plugins/premium_payment.py. Imported lazily to avoid a cycle
+    # (premium_payment imports the bot client class).
+    from plugins.premium_payment import webhook_handler
+    return await webhook_handler(request)
+
+
 # ======================== MASKED LINK HANDLER ======================== #
 
 @routes.get("/r/{hash_id:.*}", allow_head=True)

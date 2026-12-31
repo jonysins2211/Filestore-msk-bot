@@ -162,3 +162,22 @@ python3 bot.py
 ᴊᴜꜱᴛ ꜰᴏʀᴋ ᴛʜᴇ ʀᴇᴘᴏ ᴀɴᴅ ᴇᴅɪᴛ ᴀꜱ ᴘᴇʀ ʏᴏᴜʀ ɴᴇᴇᴅꜱ.
 
 <img src="https://user-images.githubusercontent.com/73097560/115834477-dbab4500-a447-11eb-908a-139a6edaec5c.gif">
+
+## Direct Premium Payment (FamGateway)
+
+`/plan` and Buy Premium open the premium plan screen inside this bot.
+With FamGateway enabled, payment success activates premium automatically
+(no admin approval, no screenshot). Manual QR/screenshot + admin approval
+remains as fallback when FamGateway is disabled or a payment is not
+detected.
+
+Hosting config (names only -- set values in hosting, never in code):
+
+- `FAMGATEWAY_API_KEY` -- FamGateway API key
+- `FAMGATEWAY_ENABLED` -- `true` for auto payment, `false` (default) for manual flow
+- `PUBLIC_URL` -- public base URL of this app; webhook is `PUBLIC_URL/famgateway/webhook`
+- `PREMIUM_BANNER_URL` -- direct image URL for the Premium banner on the plan screen
+- `ML_FILES_CHANNELS` -- optional override, comma-separated `channel_id:Name` pairs;
+  the bot must be admin with invite permission in those channels
+
+Run only 1 instance of the bot.

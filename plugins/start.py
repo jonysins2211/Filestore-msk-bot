@@ -115,15 +115,10 @@ async def start_command(client: Client, message: Message):
                 # Direct tgminiads Mini App link by default (opens inside
                 # Telegram); VERIFY_MASKED_ENABLED=True restores /r/ masking.
                 link = await get_verify_link(SHORTLINK_URL, SHORTLINK_API, f'https://telegram.me/{client.username}?start=verify_{token}')
-                # Buy Premium opens the Pay-bot directly when
-                # PAYMENT_BOT_USERNAME is set; otherwise keep the old
-                # callback flow (QR/admin message in plugins/cbb.py).
-                buy_url = premium_buy_url()
-                buy_button = (
-                    InlineKeyboardButton("• ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ •", url=buy_url)
-                    if buy_url
-                    else InlineKeyboardButton("• ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ •", callback_data="premium")
-                )
+                # Buy Premium opens the direct premium plan screen
+                # inside this bot (plugins/premium_payment.py).
+                buy_button = InlineKeyboardButton(
+                    "• ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ •", callback_data="premium")
                 btn = [
                     [InlineKeyboardButton("• ᴠᴇʀɪꜰʏ ɴᴏᴡ •", url=link),
                      InlineKeyboardButton("⁉️ ʜᴏᴡ ᴛᴏ ᴠᴇʀɪꜰʏ ⁉️", url=TUT_VID)],
@@ -358,15 +353,9 @@ async def check_plan(client: Client, message: Message):
     # Get the premium status of the user
     status_message = await check_user_plan(user_id)
 
-    # Send the response message to the user, with a direct Pay-bot
-    # Buy Premium button when PAYMENT_BOT_USERNAME is set.
-    buy_url = premium_buy_url()
-    reply_markup = (
-        InlineKeyboardMarkup(
-            [[InlineKeyboardButton("• ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ •", url=buy_url)]]
-        )
-        if buy_url
-        else None
+    # Buy Premium opens the same direct plan screen as /plan.
+    reply_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("• ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ •", callback_data="premium")]]
     )
     await message.reply(status_message, reply_markup=reply_markup)
 

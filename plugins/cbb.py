@@ -12,10 +12,16 @@ from bot import Bot
 from config import *
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from database.database import *
+from plugins.premium_payment import handle_callback as premium_handle_callback
 
 @Bot.on_callback_query()
 async def cb_handler(client: Bot, query: CallbackQuery):
     data = query.data
+
+    if data == "premium" or (data or "").startswith("prem_"):
+        # Direct premium payment inside this bot (no Pay-bot redirect).
+        await premium_handle_callback(client, query)
+        return
 
     if data == "help":
         await query.message.edit_text(
@@ -59,40 +65,6 @@ async def cb_handler(client: Bot, query: CallbackQuery):
 #
 # All rights reserved.
 #
-
-
-    elif data == "premium":
-        # Old messages still carry this callback button. When the Pay-bot
-        # is configured, open it directly instead of the QR/admin message.
-        buy_url = premium_buy_url()
-        if buy_url:
-            await query.answer(url=buy_url)
-            return
-        await query.message.delete()
-        await client.send_photo(
-            chat_id=query.message.chat.id,
-            photo=QR_PIC,
-            caption=(
-                f"👋 {query.from_user.first_name}\n\n"
-                f"🎖️ Available Plans :\n\n"
-                f"● {PRICE1}  For 30 Days Prime Membership\n\n"
-                f"● {PRICE2}  For 2 Month Prime Membership\n\n"
-                f"💵 ASK UPI ID TO ADMIN AND PAY THERE Msg Here - @Mladminbot -  <code>{UPI_ID}</code>\n\n\n"
-                f"♻️ After Payment You Will Get Instant Membership \n\n\n"
-                f"‼️ Must Send Screenshot after payment & If anyone want custom time membrship then ask admin"
-            ),
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "ADMIN 24/7", url=(SCREENSHOT_URL)
-                        )
-                    ],
-                    [InlineKeyboardButton("🔒 Close", callback_data="close")],
-                ]
-            )
-        )
-
 
 
     elif data == "close":

@@ -106,6 +106,14 @@ class Bot(Client):
         await app.setup()
         await web.TCPSite(app, "0.0.0.0", PORT).start()
 
+        # Direct premium payment: register client for the FamGateway
+        # webhook and resume polling for pending orders (restart-safe).
+        try:
+            from plugins.premium_payment import recover_pending_payments
+            asyncio.create_task(recover_pending_payments(self))
+        except Exception:
+            pass
+
 
         try: await self.send_message(OWNER_ID, text = f"<b><blockquote> Bᴏᴛ Rᴇsᴛᴀʀᴛᴇᴅ by @Codeflix_Bots</blockquote></b>")
         except: pass

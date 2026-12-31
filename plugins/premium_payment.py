@@ -1,0 +1,658 @@
+# Direct premium payment inside Filestore (no Pay-bot redirect).
+#
+# Flow: /plan or Buy Premium -> BoB-style plan screen -> plan tap ->
+# FamGateway order (QR/checkout) -> payment success is detected by
+# webhook + polling fallback -> premium is added/extended in the
+# premium-users DB automatically, no admin approval -> PREMIUM
+# ACTIVATED + ML Files channel links are sent automatically.
+#
+# Manual QR/screenshot + admin approval remains only as fallback when
+# FamGateway is disabled, order creation fails, or a payment is not
+# detected. There is no promo/discount system in Filestore, so none
+# is invented here; amounts are the exact plan prices.
+#
+# Bot load: polling runs only for active payment orders (one bounded
+# task per order, 10s interval, stops at expiry + 2 min grace).
+# File delivery / auto-batch / auto-post paths are untouched.
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+from pyrogram import filters
+from pyrogram.enums import ParseMode
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from bot import Bot
+from config import (
+    FAMGATEWAY_API_KEY,
+    FAMGATEWAY_ENABLED,
+    ML_FILES_CHANNELS,
+    OWNER_ID,
+    OWNER_TAG,
+    PREMIUM_BANNER_URL,
+    PREMIUM_INFO_URL,
+    PREMIUM_PLANS,
+    PREMIUM_SUPPORT_URL,
+    PUBLIC_URL,
+    QR_PIC,
+    UPI_ID,
+)
+from database import db_payment
+from database.db_premium import extend_premium_days
+
+logger = logging.getLogger(__name__)
+
+FAMGATEWAY_BASE = "https://famgateway.in"
+ORDER_TTL_SECONDS = 300          # FamGateway order validity: 5 minutes
+GRACE_SECONDS = 120              # final verify window after expiry
+POLL_INTERVAL_SECONDS = 10
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10)
+
+_client = None                   # set on bot start (webhook/polling)
+_poll_tasks = {}                 # pid -> asyncio.Task
+
+
+def set_client(client):
+    global _client
+    _client = client
+
+
+def famgateway_ready():
+    return bool(FAMGATEWAY_ENABLED and FAMGATEWAY_API_KEY)
+
+
+# ------------------------------------------------------------------
+# Buttons (colored when the library supports style, plain otherwise)
+# ------------------------------------------------------------------
+
+def _button(text, style=None, **kwargs):
+    if style:
+        try:
+            return InlineKeyboardButton(text, style=style, **kwargs)
+        except TypeError:
+            pass  # pyrofork 2.3.x has no style kwarg -> plain button
+    return InlineKeyboardButton(text, **kwargs)
+
+
+def plan_screen_caption():
+    lines = [
+        "💳 <b>UPI PAYMENT</b>",
+        "",
+        "💎 <b>ML FILES PREMIUM MEMBERSHIP</b>",
+        "",
+        "🎖️ <b>CHOOSE YOUR PLAN</b>",
+        "",
+    ]
+    for key, (label, days, amount, popular) in PREMIUM_PLANS.items():
+        mark = "🔥 " if popular else "▪️ "
+        suffix = " • MOST POPULAR" if popular else ""
+        lines.append(f"{mark}{label} — ₹{amount}{suffix}")
+    lines += [
+        "",
+        "Payment success ayithe premium automatic ga activate avuthundi.",
+        "Screenshot pampalsina avasaram ledhu.",
+    ]
+    return "\n".join(lines)
+
+
+def plan_screen_markup():
+    rows = []
+    items = list(PREMIUM_PLANS.items())
+    # 2-column rows for normal plans; most-popular full width green.
+    normal = [(k, v) for k, v in items if not v[3]]
+    popular = [(k, v) for k, v in items if v[3]]
+    for i in range(0, len(normal), 2):
+        row = []
+        for key, (label, days, amount, _) in normal[i:i + 2]:
+            style = "danger" if key == "1y" else "primary"
+            row.append(_button(
+                f"{label.upper()} • ₹{amount}",
+                style=style,
+                callback_data=f"prem_plan_{key}",
+            ))
+        rows.append(row)
+    for key, (label, days, amount, _) in popular:
+        rows.append([_button(
+            f"🔥 {label.upper()} • MOST POPULAR • ₹{amount}",
+            style="success",
+            callback_data=f"prem_plan_{key}",
+        )])
+    info_row = []
+    if PREMIUM_INFO_URL:
+        info_row.append(InlineKeyboardButton(
+            "Check More Info About Premium ↗", url=PREMIUM_INFO_URL))
+    if PREMIUM_SUPPORT_URL:
+        info_row.append(InlineKeyboardButton(
+            "💬 Contact Support ↗", url=PREMIUM_SUPPORT_URL))
+    if info_row:
+        rows.append(info_row)
+    rows.append([_button("⇐ BACK ⇐", style="success",
+                         callback_data="prem_back")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_plan_screen(client, chat_id):
+    """The one premium screen used by /plan and every Buy Premium."""
+    caption = plan_screen_caption()
+    markup = plan_screen_markup()
+    if PREMIUM_BANNER_URL:
+        try:
+            return await client.send_photo(
+                chat_id, PREMIUM_BANNER_URL,
+                caption=caption, reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            logger.warning("Premium banner failed, sending text screen")
+    return await client.send_message(
+        chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML,
+    )
+
+
+@Bot.on_message(filters.command("plan") & filters.private, group=-1)
+async def plan_command(client, message):
+    await send_plan_screen(client, message.chat.id)
+
+
+# ------------------------------------------------------------------
+# FamGateway API (key only in header, never logged)
+# ------------------------------------------------------------------
+
+def _unwrap(payload):
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        merged = dict(payload["data"])
+        for key, value in payload.items():
+            merged.setdefault(key, value)
+        return merged
+    return payload if isinstance(payload, dict) else {}
+
+
+async def fam_create_order(amount, user_id):
+    """Create a FamGateway order. Returns dict or None on any failure."""
+    body = {"amount": amount, "customer_name": str(user_id)}
+    if PUBLIC_URL:
+        body["webhook_url"] = PUBLIC_URL.rstrip("/") + "/famgateway/webhook"
+    try:
+        async with aiohttp.ClientSession(timeout=HTTP_TIMEOUT) as session:
+            async with session.post(
+                FAMGATEWAY_BASE + "/api/create-order",
+                json=body,
+                headers={"X-Api-Key": FAMGATEWAY_API_KEY},
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning("FamGateway create-order HTTP %s", resp.status)
+                    return None
+                data = _unwrap(await resp.json(content_type=None))
+    except Exception as exc:
+        logger.warning("FamGateway create-order failed: %s", type(exc).__name__)
+        return None
+    if not data.get("order_id"):
+        return None
+    return data
+
+
+async def fam_verify_order(fam_order_id):
+    """Authoritative status check. Returns dict or None on failure."""
+    try:
+        async with aiohttp.ClientSession(timeout=HTTP_TIMEOUT) as session:
+            async with session.get(
+                FAMGATEWAY_BASE + "/api/verify-order.php",
+                params={"order_id": fam_order_id},
+                headers={"X-Api-Key": FAMGATEWAY_API_KEY},
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                return _unwrap(await resp.json(content_type=None))
+    except Exception as exc:
+        logger.warning("FamGateway verify failed: %s", type(exc).__name__)
+        return None
+
+
+def verify_webhook_signature(raw_body, signature):
+    if not signature or not FAMGATEWAY_API_KEY:
+        return False
+    expected = hmac.new(
+        FAMGATEWAY_API_KEY.encode(), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature.strip().lower())
+
+
+def _paid_amount_matches(payment, verified):
+    try:
+        paid = float(verified.get("amount", verified.get("payable_amount")))
+    except (TypeError, ValueError):
+        return False
+    return abs(paid - float(payment["amount"])) < 0.01
+
+
+# ------------------------------------------------------------------
+# Activation (single winner: webhook / polling / manual approve)
+# ------------------------------------------------------------------
+
+async def send_ml_channel_links(client, user_id):
+    """3 single-use, 12-hour ML Files invite links. Best effort."""
+    lines = []
+    expire = datetime.now(timezone.utc) + timedelta(hours=12)
+    for channel_id, name in ML_FILES_CHANNELS:
+        try:
+            link = await client.create_chat_invite_link(
+                channel_id, member_limit=1, expire_date=expire,
+            )
+            lines.append(f"• <b>{name}</b>\n{link.invite_link}")
+        except Exception:
+            logger.warning("ML channel link failed for %s", channel_id)
+    if not lines:
+        return
+    text = (
+        "<b>You Must Join these 3 Channels to access premium content</b>\n\n"
+        + "\n\n".join(lines)
+        + "\n\nLinks single-use, 12 hours lo expire avuthayi."
+    )
+    try:
+        await client.send_message(user_id, text, parse_mode=ParseMode.HTML)
+    except Exception:
+        logger.warning("ML links send failed for user %s", user_id)
+
+
+async def activate_payment(client, payment, utr=None, source="famgateway"):
+    """Claim + activate exactly once. Returns True if this call did it.
+
+    No admin approval is involved: premium-users DB is updated
+    automatically, then PREMIUM ACTIVATED + ML links are sent.
+    """
+    claimed = await db_payment.claim_payment(
+        payment["_id"], utr=utr, source=source)
+    if not claimed:
+        return False
+    try:
+        valid_until = await extend_premium_days(
+            claimed["user_id"], claimed["days"])
+    except Exception:
+        logger.exception("Premium extend failed for %s", claimed["_id"])
+        await db_payment.release_claim(claimed["_id"])
+        return False
+    await db_payment.finish_activation(claimed["_id"], valid_until)
+    _cancel_poll(claimed["_id"])
+    label = PREMIUM_PLANS.get(claimed["plan_key"], ("Premium",))[0]
+    text = (
+        "🎉 <b>PREMIUM ACTIVATED</b>\n\n"
+        f"Plan: <b>{label}</b>\n"
+        f"Valid Until: <b>{valid_until.strftime('%d %b %Y, %I:%M %p IST')}</b>\n\n"
+        "Premium automatic ga activate ayyindi. Enjoy!"
+    )
+    try:
+        await client.send_message(
+            claimed["user_id"], text, parse_mode=ParseMode.HTML)
+    except Exception:
+        logger.warning("Activated message failed for %s", claimed["user_id"])
+    await send_ml_channel_links(client, claimed["user_id"])
+    return True
+
+
+async def check_and_activate(client, payment):
+    """Verify with FamGateway and activate if truly paid.
+
+    User/plan/amount always come from our DB record, never from the
+    webhook payload. Returns 'activated', 'pending', 'expired' or
+    'mismatch'.
+    """
+    if not payment.get("fam_order_id"):
+        return "pending"
+    verified = await fam_verify_order(payment["fam_order_id"])
+    if not verified:
+        return "pending"
+    status = str(verified.get("status", "")).lower()
+    if status in ("success", "paid", "completed"):
+        if str(verified.get("order_id", payment["fam_order_id"])) != str(
+                payment["fam_order_id"]):
+            return "mismatch"
+        if not _paid_amount_matches(payment, verified):
+            logger.warning("FamGateway amount mismatch for %s", payment["_id"])
+            await db_payment.update_payment(
+                payment["_id"], status="manual_review")
+            return "mismatch"
+        utr = verified.get("utr") or verified.get("utr_number")
+        done = await activate_payment(client, payment, utr=utr)
+        return "activated" if done else "pending"
+    if status == "expired":
+        return "expired"
+    return "pending"
+
+
+# ------------------------------------------------------------------
+# Polling fallback + expiry (bounded to active orders only)
+# ------------------------------------------------------------------
+
+def _cancel_poll(pid):
+    task = _poll_tasks.pop(pid, None)
+    if task and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+
+
+def _ensure_utc(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+async def _poll_order(client, pid):
+    try:
+        while True:
+            payment = await db_payment.get_payment(pid)
+            if not payment or payment["status"] not in ("pending", "expired"):
+                return
+            result = await check_and_activate(client, payment)
+            if result in ("activated", "mismatch"):
+                return
+            now = datetime.now(timezone.utc)
+            expires = _ensure_utc(payment.get("expires_at"))
+            if expires and now > expires + timedelta(seconds=GRACE_SECONDS):
+                if await db_payment.mark_expired(pid):
+                    await _send_expiry_message(client, payment)
+                return
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Premium polling failed for %s", pid)
+    finally:
+        _poll_tasks.pop(pid, None)
+
+
+def start_polling(client, pid):
+    if pid in _poll_tasks and not _poll_tasks[pid].done():
+        return
+    _poll_tasks[pid] = asyncio.create_task(_poll_order(client, pid))
+
+
+async def _send_expiry_message(client, payment):
+    label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
+    text = (
+        "⌛ <b>Payment link expired</b>\n\n"
+        f"Plan: <b>{label}</b> • ₹{payment['amount']}\n\n"
+        "Pay cheyyalante Resend Link tap cheyyandi. "
+        "Already pay chesi unte screenshot pampandi, admin check chestadu."
+    )
+    markup = InlineKeyboardMarkup([
+        [_button("↻ Resend Link", style="success",
+                 callback_data=f"prem_resend_{payment['plan_key']}")],
+        [InlineKeyboardButton(
+            "📸 Screenshot Pampistha",
+            callback_data=f"prem_manual_{payment['_id']}")],
+        [_button("⇐ BACK ⇐", style="success", callback_data="prem_back")],
+    ])
+    try:
+        await client.send_message(
+            payment["user_id"], text,
+            reply_markup=markup, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+async def recover_pending_payments(client):
+    """Restart recovery: resume polling for still-valid orders."""
+    set_client(client)
+    try:
+        await db_payment.ensure_payment_indexes()
+        for payment in await db_payment.recoverable_payments(GRACE_SECONDS):
+            start_polling(client, payment["_id"])
+    except Exception:
+        logger.exception("Premium payment recovery failed")
+
+
+# ------------------------------------------------------------------
+# Plan tap -> order / manual fallback screens
+# ------------------------------------------------------------------
+
+def _payment_caption(payment):
+    label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
+    return (
+        "💳 <b>UPI PAYMENT</b>\n\n"
+        f"Plan: <b>{label}</b>\n"
+        f"Amount: <b>₹{payment['amount']}</b>\n\n"
+        "QR scan chesi pay cheyyandi, leda Pay Now tap cheyyandi.\n"
+        "Payment success ayithe premium automatic ga activate avuthundi.\n\n"
+        "⏱️ Ee link 5 minutes matrame valid."
+    )
+
+
+def _payment_markup(payment):
+    rows = []
+    if payment.get("checkout_url"):
+        rows.append([_button("• PAY NOW •", style="success",
+                             url=payment["checkout_url"])])
+    rows.append([InlineKeyboardButton(
+        "📸 Payment Ayyindi, Screenshot Pampistha",
+        callback_data=f"prem_manual_{payment['_id']}")])
+    rows.append([
+        InlineKeyboardButton("↻ Resend Link",
+                             callback_data=f"prem_resend_{payment['plan_key']}"),
+        _button("⇐ BACK ⇐", style="success", callback_data="prem_back"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_manual_screen(client, chat_id, payment):
+    label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
+    caption = (
+        "💳 <b>UPI PAYMENT</b>\n\n"
+        f"Plan: <b>{label}</b>\n"
+        f"Amount: <b>₹{payment['amount']}</b>\n\n"
+        f"UPI ID: <code>{UPI_ID}</code>\n"
+        "(tap cheste copy avuthundi)\n\n"
+        "QR scan chesi pay chesi, screenshot ikkade pampandi.\n"
+        f"Admin @{OWNER_TAG} check chesi premium activate chestadu."
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "📸 Screenshot Pampistha",
+            callback_data=f"prem_manual_{payment['_id']}")],
+        [_button("⇐ BACK ⇐", style="success", callback_data="prem_back")],
+    ])
+    try:
+        return await client.send_photo(
+            chat_id, QR_PIC, caption=caption,
+            reply_markup=markup, parse_mode=ParseMode.HTML)
+    except Exception:
+        return await client.send_message(
+            chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def start_plan_payment(client, chat_id, user_id, plan_key):
+    plan = PREMIUM_PLANS.get(plan_key)
+    if not plan:
+        return None
+    label, days, amount, _ = plan
+    payment = await db_payment.create_payment(
+        user_id, plan_key, days, amount, expires_in=ORDER_TTL_SECONDS)
+    if not famgateway_ready():
+        await _send_manual_screen(client, chat_id, payment)
+        return payment
+    order = await fam_create_order(amount, user_id)
+    if not order:
+        await client.send_message(
+            chat_id,
+            "⚠️ Auto payment ippudu available ledhu. "
+            "Manual ga pay chesi screenshot pampandi.",
+        )
+        await _send_manual_screen(client, chat_id, payment)
+        return payment
+    payment = await db_payment.attach_fam_order(
+        payment["_id"], str(order["order_id"]),
+        order.get("qr_url"), order.get("checkout_url"),
+    ) or payment
+    caption = _payment_caption(payment)
+    markup = _payment_markup(payment)
+    sent = None
+    if payment.get("qr_url"):
+        try:
+            sent = await client.send_photo(
+                chat_id, payment["qr_url"], caption=caption,
+                reply_markup=markup, parse_mode=ParseMode.HTML)
+        except Exception:
+            sent = None
+    if sent is None:
+        await client.send_message(
+            chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+    start_polling(client, payment["_id"])
+    return payment
+
+
+# ------------------------------------------------------------------
+# Callbacks (routed from plugins/cbb.py catch-all handler)
+# ------------------------------------------------------------------
+
+async def handle_callback(client, query):
+    """Handle prem_* callbacks. Returns True if handled."""
+    data = query.data or ""
+    user_id = query.from_user.id
+    chat_id = query.message.chat.id
+
+    if data in ("premium", "prem_plans"):
+        await query.answer()
+        await send_plan_screen(client, chat_id)
+        return True
+
+    if data == "prem_back":
+        await query.answer()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return True
+
+    if data.startswith("prem_plan_") or data.startswith("prem_resend_"):
+        plan_key = data.rsplit("_", 1)[-1]
+        await query.answer()
+        await start_plan_payment(client, chat_id, user_id, plan_key)
+        return True
+
+    if data.startswith("prem_manual_"):
+        pid = data[len("prem_manual_"):]
+        payment = await db_payment.get_payment(pid)
+        if not payment or payment["user_id"] != user_id:
+            await query.answer("Payment not found.", show_alert=True)
+            return True
+        await db_payment.update_payment(pid, awaiting_screenshot=True)
+        await query.answer()
+        await client.send_message(
+            chat_id,
+            "📸 Payment screenshot ikkade pampandi.\n\n"
+            f"Admin @{OWNER_TAG} check chesi premium activate chestadu.",
+        )
+        return True
+
+    if data.startswith("prem_approve_") or data.startswith("prem_reject_"):
+        if user_id != OWNER_ID:
+            await query.answer("Admin only.", show_alert=True)
+            return True
+        approve = data.startswith("prem_approve_")
+        pid = data.rsplit("_", 1)[-1]
+        payment = await db_payment.get_payment(pid)
+        if not payment:
+            await query.answer("Payment not found.", show_alert=True)
+            return True
+        if approve:
+            done = await activate_payment(
+                client, payment, source="manual")
+            await query.answer(
+                "Premium activated." if done else "Already processed.")
+            if done:
+                try:
+                    await query.message.edit_caption(
+                        caption=(query.message.caption or "")
+                        + "\n\n✅ Approved — premium activated.")
+                except Exception:
+                    pass
+        else:
+            await db_payment.update_payment(pid, status="rejected")
+            _cancel_poll(pid)
+            await query.answer("Rejected.")
+            try:
+                await client.send_message(
+                    payment["user_id"],
+                    "❌ Payment screenshot verify avvaledhu.\n\n"
+                    f"Doubt unte admin @{OWNER_TAG} ni message cheyyandi.",
+                )
+            except Exception:
+                pass
+        return True
+
+    return False
+
+
+# ------------------------------------------------------------------
+# Screenshot fallback (only when a payment is waiting for one)
+# ------------------------------------------------------------------
+
+@Bot.on_message(filters.private & filters.photo, group=-1)
+async def screenshot_handler(client, message):
+    if not message.from_user:
+        await message.continue_propagation()
+        return
+    payment = await db_payment.get_active_payment(message.from_user.id)
+    if not payment or not payment.get("awaiting_screenshot"):
+        # Not a payment screenshot: let normal handlers see it.
+        await message.continue_propagation()
+        return
+    label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
+    caption = (
+        "🧾 <b>Premium Payment Screenshot</b>\n\n"
+        f"User: {message.from_user.mention} (<code>{message.from_user.id}</code>)\n"
+        f"Plan: <b>{label}</b> • ₹{payment['amount']}\n"
+        f"Payment ID: <code>{payment['_id']}</code>"
+    )
+    markup = InlineKeyboardMarkup([[
+        _button("✅ Approve", style="success",
+                callback_data=f"prem_approve_{payment['_id']}"),
+        _button("❌ Reject", style="danger",
+                callback_data=f"prem_reject_{payment['_id']}"),
+    ]])
+    try:
+        sent = await client.send_photo(
+            OWNER_ID, message.photo.file_id,
+            caption=caption, reply_markup=markup,
+            parse_mode=ParseMode.HTML)
+        await db_payment.update_payment(
+            payment["_id"], screenshot_msg_id=sent.id,
+            awaiting_screenshot=False)
+    except Exception:
+        logger.exception("Screenshot forward to admin failed")
+    await message.reply_text(
+        "✅ <b>SCREENSHOT RECEIVED</b>\n\n"
+        "Admin check chesi premium activate chestadu.\n"
+        f"Premium activate avvakapothe admin @{OWNER_TAG} ni message cheyyandi.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ------------------------------------------------------------------
+# FamGateway webhook (routed from plugins/route.py)
+# ------------------------------------------------------------------
+
+async def webhook_handler(request):
+    from aiohttp import web
+
+    raw = await request.read()
+    signature = request.headers.get("X-FamGateway-Signature", "")
+    if not verify_webhook_signature(raw, signature):
+        return web.json_response({"error": "invalid signature"}, status=401)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    fam_order_id = str(payload.get("order_id") or "")
+    if fam_order_id and _client is not None:
+        payment = await db_payment.get_by_fam_order(fam_order_id)
+        if payment and payment["status"] in ("pending", "expired"):
+            # Authoritative verify + activation in background so the
+            # webhook returns fast; duplicates are claim-safe.
+            asyncio.create_task(check_and_activate(_client, payment))
+    return web.json_response({"status": "received"})
