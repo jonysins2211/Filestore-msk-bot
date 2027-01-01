@@ -137,7 +137,8 @@ async def get_active_payment(user_id):
     )
 
 
-async def attach_fam_order(pid, fam_order_id, qr_url, checkout_url):
+async def attach_fam_order(pid, fam_order_id, qr_url, checkout_url,
+                           upi_intent=None):
     """Store the gateway order on a pending payment.
 
     Returns the updated doc, or None if the payment is no longer
@@ -153,6 +154,7 @@ async def attach_fam_order(pid, fam_order_id, qr_url, checkout_url):
                 "fam_order_id": fam_order_id,
                 "qr_url": qr_url,
                 "checkout_url": checkout_url,
+                "upi_intent": upi_intent,
                 "updated_at": _now(),
             }},
             return_document=ReturnDocument.AFTER,
