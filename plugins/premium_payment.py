@@ -22,7 +22,7 @@ import io
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import aiohttp
 from pyrogram import filters
@@ -164,6 +164,49 @@ def _qr_url_for(order_or_payment):
     return None
 
 
+def _payable_amount(data, fallback=None):
+    """Exact amount the payer must transfer (may be plan + 0.01)."""
+    for key in ("payable_amount", "amount"):
+        try:
+            if data and data.get(key) is not None:
+                return float(data[key])
+        except (TypeError, ValueError):
+            pass
+    return float(fallback) if fallback is not None else None
+
+
+def _fmt_amount(value):
+    return f"{float(value):.2f}".rstrip("0").rstrip(".")
+
+
+def _valid_upi_intent(upi_intent, order_id=None, payable=None):
+    """Generated QR is safe only from a complete gateway intent:
+    pa + am == payable + tr/tn carrying the order reference.
+    A QR built from a bare UPI id has no order reference and
+    FamGateway can never attribute the payment."""
+    if not upi_intent:
+        return False
+    try:
+        parsed = urlparse(str(upi_intent))
+        q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+    except Exception:
+        return False
+    if parsed.scheme != "upi" or not q.get("pa") or not q.get("am"):
+        return False
+    if payable is not None:
+        try:
+            if abs(float(q["am"]) - float(payable)) > 0.001:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if order_id:
+        ref = str(order_id)
+        if ref not in (q.get("tr", ""), q.get("tn", "")) \
+                and ref not in q.get("tr", "") and ref not in q.get("tn", ""):
+            return False
+    return True
+
+
 async def _download_image(url):
     """Download an image as BytesIO, or None. Telegram sometimes
     rejects a photo URL (redirect/content-type); uploading the
@@ -190,11 +233,15 @@ async def _download_image(url):
     return photo
 
 
-def _generated_qr_photo(upi_intent):
-    """Generate a QR PNG from the order's upi_intent, or None when
-    the optional qrcode package is unavailable. Only the gateway's
-    own intent is used, so the payable amount stays exact."""
-    if not upi_intent:
+def _generated_qr_photo(upi_intent, order_id=None, payable=None):
+    """Generate a QR PNG from the order's upi_intent, or None.
+    Only a complete validated gateway intent is used (pa, exact
+    payable am, tr/tn order reference); never a bare UPI id."""
+    if not _valid_upi_intent(upi_intent, order_id, payable):
+        if upi_intent:
+            logger.warning(
+                "Refusing generated QR: incomplete upi_intent order=%s",
+                order_id)
         return None
     try:
         import qrcode
@@ -210,42 +257,38 @@ def _generated_qr_photo(upi_intent):
 
 
 async def _edit_media_photo(client, chat_id, message, photo_url,
-                            caption, markup, upi_intent=None):
-    """Edit a photo message's media to the QR image, trying in
-    order: photo URL, downloaded bytes, generated QR. True if
-    any attempt succeeds."""
-    sources = []
-    if photo_url:
-        sources.append(photo_url)
-    for source in list(sources):
+                            caption, markup, upi_intent=None,
+                            order_id=None, payable=None):
+    """Edit a photo message's media to the exact FamGateway order
+    QR, trying in order: downloaded qr-image bytes (avoids any
+    Telegram URL fetch/cache serving a stale QR), photo URL,
+    validated generated QR. True if any attempt succeeds."""
+    attempts = []
+    if isinstance(photo_url, str):
+        downloaded = await _download_image(photo_url)
+        if downloaded is not None:
+            attempts.append(("qr-image-bytes", downloaded))
+        attempts.append(("qr-url", photo_url))
+    elif photo_url:
+        attempts.append(("bytes", photo_url))
+    for source_name, source in attempts:
         try:
+            if hasattr(source, "seek"):
+                source.seek(0)
             await client.edit_message_media(
                 chat_id, message.id,
                 InputMediaPhoto(source, caption=caption,
                                 parse_mode=ParseMode.HTML),
                 reply_markup=markup,
             )
+            logger.info("Premium QR shown order=%s payable=%s source=%s",
+                        order_id, payable, source_name)
             return True
         except Exception as exc:
             logger.warning(
                 "Premium QR media edit failed (%s): %s",
-                "url" if isinstance(source, str) else "bytes",
-                type(exc).__name__)
-    if isinstance(photo_url, str):
-        downloaded = await _download_image(photo_url)
-        if downloaded is not None:
-            try:
-                await client.edit_message_media(
-                    chat_id, message.id,
-                    InputMediaPhoto(downloaded, caption=caption,
-                                    parse_mode=ParseMode.HTML),
-                    reply_markup=markup,
-                )
-                return True
-            except Exception as exc:
-                logger.warning("Premium QR bytes edit failed: %s",
-                               type(exc).__name__)
-    generated = _generated_qr_photo(upi_intent)
+                source_name, type(exc).__name__)
+    generated = _generated_qr_photo(upi_intent, order_id, payable)
     if generated is not None:
         try:
             await client.edit_message_media(
@@ -254,6 +297,8 @@ async def _edit_media_photo(client, chat_id, message, photo_url,
                                 parse_mode=ParseMode.HTML),
                 reply_markup=markup,
             )
+            logger.info("Premium QR shown order=%s payable=%s source=%s",
+                        order_id, payable, "generated-intent")
             return True
         except Exception as exc:
             logger.warning("Premium generated QR edit failed: %s",
@@ -262,7 +307,7 @@ async def _edit_media_photo(client, chat_id, message, photo_url,
 
 
 async def _edit_screen(client, chat_id, message, photo_url, caption, markup,
-                       upi_intent=None):
+                       upi_intent=None, order_id=None, payable=None):
     """Edit an existing bot message in place. True if edited.
 
     Photo message + new photo -> edit media (QR replaces banner),
@@ -280,7 +325,7 @@ async def _edit_screen(client, chat_id, message, photo_url, caption, markup,
         if (photo_url or upi_intent) and getattr(message, "photo", None):
             return await _edit_media_photo(
                 client, chat_id, message, photo_url, caption, markup,
-                upi_intent=upi_intent)
+                upi_intent=upi_intent, order_id=order_id, payable=payable)
         elif getattr(message, "photo", None):
             await client.edit_message_caption(
                 chat_id, message.id, caption=caption,
@@ -401,7 +446,8 @@ def _paid_amount_matches(payment, verified):
     except (TypeError, ValueError):
         return False
     # FamGateway may add +0.01 payable isolation amount.
-    return abs(paid - float(payment["amount"])) <= 0.011
+    expected = _payable_amount(payment, payment["amount"])
+    return abs(paid - expected) <= 0.011
 
 
 class _MsgRef:
@@ -671,8 +717,9 @@ def _payment_caption(payment):
     return (
         "💳 <b>UPI PAYMENT</b>\n\n"
         f"Plan: <b>{label}</b>\n"
-        f"Amount: <b>₹{payment['amount']}</b>\n\n"
-        "QR scan chesi pay cheyyandi, leda Pay Now tap cheyyandi.\n"
+        f"Amount: <b>₹{_fmt_amount(_payable_amount(payment, payment['amount']))}</b>\n\n"
+        "QR scan chesi exact amount pay cheyyandi, amount marchakandi.\n"
+        "Leda Pay Now tap cheyyandi.\n"
         "Payment success ayithe premium automatic ga activate avuthundi.\n\n"
         "⏱️ Ee link 5 minutes matrame valid."
     )
@@ -719,7 +766,7 @@ async def _send_manual_screen(client, chat_id, payment, message=None,
 
 async def _show_payment_window(client, chat_id, payment, photo_url,
                                caption, markup, message=None,
-                               upi_intent=None):
+                               upi_intent=None, order_id=None, payable=None):
     """Show the QR payment window in the SAME message; a fresh QR
     photo only as fallback when editing is impossible (old message,
     or a text plan screen that cannot become a photo). Stores the
@@ -729,17 +776,21 @@ async def _show_payment_window(client, chat_id, payment, photo_url,
     if message is not None and getattr(message, "photo", None) \
             and await _edit_screen(client, chat_id, message,
                                    photo_url, caption, markup,
-                                   upi_intent=upi_intent):
+                                   upi_intent=upi_intent,
+                                   order_id=order_id, payable=payable):
         await db_payment.update_payment(
             payment["_id"], pay_chat_id=chat_id, pay_msg_id=message.id)
         return message
     sent = None
-    sources = [photo_url] if photo_url else []
+    sources = []
     if isinstance(photo_url, str):
         downloaded = await _download_image(photo_url)
         if downloaded is not None:
             sources.append(downloaded)
-    generated = _generated_qr_photo(upi_intent)
+        sources.append(photo_url)
+    elif photo_url:
+        sources.append(photo_url)
+    generated = _generated_qr_photo(upi_intent, order_id, payable)
     if generated is not None:
         sources.append(generated)
     for source in sources:
@@ -772,6 +823,28 @@ async def _show_payment_window(client, chat_id, payment, photo_url,
     return sent
 
 
+async def _send_order_error_screen(client, chat_id, payment, message=None):
+    """Auto order failed: retry screen, NO static manual QR (that QR
+    carries no order reference and can never auto-approve)."""
+    label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
+    caption = (
+        "⚠️ <b>Auto payment ippudu available ledhu</b>\n\n"
+        f"Plan: <b>{label}</b> • ₹{payment['amount']}\n\n"
+        "Konchem wait chesi Resend Link tap cheyyandi."
+    )
+    markup = InlineKeyboardMarkup([
+        [_button("↻ Resend Link", style="success",
+                 callback_data=f"prem_resend_{payment['plan_key']}")],
+        [_button("⇐ Change Plan", style="success",
+                 callback_data="prem_plans")],
+    ])
+    if message is not None and await _edit_screen(
+            client, chat_id, message, None, caption, markup):
+        return message
+    return await client.send_message(
+        chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
 async def start_plan_payment(client, chat_id, user_id, plan_key,
                              message=None):
     """Plan tap -> payment window edited into the same message."""
@@ -790,15 +863,21 @@ async def start_plan_payment(client, chat_id, user_id, plan_key,
         return payment
     order = await fam_create_order(amount, user_id)
     if not order:
-        await _send_manual_screen(
-            client, chat_id, payment, message=message,
-            notice="⚠️ Auto payment ippudu available ledhu.")
+        # Never show the static manual QR here: it has no FamGateway
+        # order reference, so a payment to it can never auto-approve.
+        await _send_order_error_screen(client, chat_id, payment,
+                                       message=message)
         return payment
     qr_url = _qr_url_for(order)
+    payable = _payable_amount(order, amount)
+    logger.info("FamGateway order %s plan=%s amount=%s payable=%s qr=%s",
+                order["order_id"], plan_key, amount, payable,
+                "qr_url" if order.get("qr_url") else "qr-image-derived")
     payment = await db_payment.attach_fam_order(
         payment["_id"], str(order["order_id"]),
         qr_url, order.get("checkout_url"),
         upi_intent=order.get("upi_intent"),
+        payable_amount=payable,
     ) or payment
     # attach returns fresh doc; keep window ids if they were stored
     if message is not None and not payment.get("pay_msg_id"):
@@ -809,7 +888,8 @@ async def start_plan_payment(client, chat_id, user_id, plan_key,
         client, chat_id, payment, _qr_url_for(payment) or qr_url,
         _payment_caption(payment), _payment_markup(payment),
         message=message,
-        upi_intent=payment.get("upi_intent") or order.get("upi_intent"))
+        upi_intent=payment.get("upi_intent") or order.get("upi_intent"),
+        order_id=str(order["order_id"]), payable=payable)
     start_polling(client, payment["_id"])
     return payment
 
