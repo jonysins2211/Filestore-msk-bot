@@ -25,7 +25,11 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 from pyrogram import filters
 from pyrogram.enums import ParseMode
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+)
 
 from bot import Bot
 from config import (
@@ -136,10 +140,52 @@ def plan_screen_markup():
     return InlineKeyboardMarkup(rows)
 
 
-async def send_plan_screen(client, chat_id):
-    """The one premium screen used by /plan and every Buy Premium."""
+async def _edit_screen(client, chat_id, message, photo_url, caption, markup):
+    """Edit an existing bot message in place. True if edited.
+
+    Photo message + new photo -> edit media (QR replaces banner).
+    Photo message without new photo -> edit caption.
+    Text message -> edit text (Pay Now button still carries checkout).
+    Any failure returns False so the caller can send a fresh message
+    as a safe fallback (message too old / media edit unsupported).
+    """
+    if message is None:
+        return False
+    try:
+        if photo_url and getattr(message, "photo", None):
+            await client.edit_message_media(
+                chat_id, message.id,
+                InputMediaPhoto(photo_url, caption=caption,
+                                parse_mode=ParseMode.HTML),
+                reply_markup=markup,
+            )
+        elif getattr(message, "photo", None):
+            await client.edit_message_caption(
+                chat_id, message.id, caption=caption,
+                reply_markup=markup, parse_mode=ParseMode.HTML,
+            )
+        else:
+            await client.edit_message_text(
+                chat_id, message.id, caption,
+                reply_markup=markup, parse_mode=ParseMode.HTML,
+            )
+        return True
+    except Exception:
+        logger.warning("Premium screen edit failed, will send fresh")
+        return False
+
+
+async def send_plan_screen(client, chat_id, message=None):
+    """The one premium screen used by /plan and every Buy Premium.
+
+    With `message` (Buy Premium / Change Plan tap) the same message
+    is edited into the plan screen; no separate message is sent.
+    """
     caption = plan_screen_caption()
     markup = plan_screen_markup()
+    if await _edit_screen(client, chat_id, message,
+                          PREMIUM_BANNER_URL, caption, markup):
+        return message
     if PREMIUM_BANNER_URL:
         try:
             return await client.send_photo(
@@ -205,7 +251,12 @@ async def fam_verify_order(fam_order_id):
                 params={"order_id": fam_order_id},
                 headers={"X-Api-Key": FAMGATEWAY_API_KEY},
             ) as resp:
+                if resp.status == 408:
+                    return {"status": "expired", "order_id": fam_order_id}
                 if resp.status != 200:
+                    logger.warning(
+                        "FamGateway verify HTTP %s for order %s",
+                        resp.status, fam_order_id)
                     return None
                 return _unwrap(await resp.json(content_type=None))
     except Exception as exc:
@@ -227,7 +278,16 @@ def _paid_amount_matches(payment, verified):
         paid = float(verified.get("amount", verified.get("payable_amount")))
     except (TypeError, ValueError):
         return False
-    return abs(paid - float(payment["amount"])) < 0.01
+    # FamGateway may add +0.01 payable isolation amount.
+    return abs(paid - float(payment["amount"])) <= 0.011
+
+
+class _MsgRef:
+    """Minimal message reference for editing a stored payment window."""
+
+    def __init__(self, msg_id, photo=False):
+        self.id = msg_id
+        self.photo = True if photo else None
 
 
 # ------------------------------------------------------------------
@@ -235,28 +295,78 @@ def _paid_amount_matches(payment, verified):
 # ------------------------------------------------------------------
 
 async def send_ml_channel_links(client, user_id):
-    """3 single-use, 12-hour ML Files invite links. Best effort."""
+    """3 single-use, 12-hour ML Files invite links.
+
+    Returns number of links sent. Failures are never silent: each
+    failed channel is logged with its error, the owner is notified
+    (bot must be admin with invite permission in that channel), and
+    the user gets a fallback message instead of nothing.
+    """
     lines = []
+    failed = []
     expire = datetime.now(timezone.utc) + timedelta(hours=12)
     for channel_id, name in ML_FILES_CHANNELS:
-        try:
-            link = await client.create_chat_invite_link(
-                channel_id, member_limit=1, expire_date=expire,
-            )
+        link = None
+        last_error = None
+        for _attempt in range(2):  # one retry for transient errors
+            try:
+                link = await client.create_chat_invite_link(
+                    channel_id, member_limit=1, expire_date=expire,
+                )
+                break
+            except Exception as e:
+                last_error = e
+        if link is not None:
             lines.append(f"• <b>{name}</b>\n{link.invite_link}")
-        except Exception:
-            logger.warning("ML channel link failed for %s", channel_id)
-    if not lines:
-        return
-    text = (
-        "<b>You Must Join these 3 Channels to access premium content</b>\n\n"
-        + "\n\n".join(lines)
-        + "\n\nLinks single-use, 12 hours lo expire avuthayi."
-    )
-    try:
-        await client.send_message(user_id, text, parse_mode=ParseMode.HTML)
-    except Exception:
-        logger.warning("ML links send failed for user %s", user_id)
+        else:
+            failed.append((channel_id, name, last_error))
+            logger.warning(
+                "ML channel link failed for %s (%s): %s: %s",
+                channel_id, name,
+                type(last_error).__name__, last_error)
+    if lines:
+        text = (
+            "<b>You Must Join these 3 Channels to access premium "
+            "content</b>\n\n"
+            + "\n\n".join(lines)
+            + "\n\nLinks single-use, 12 hours lo expire avuthayi."
+        )
+        try:
+            await client.send_message(
+                user_id, text, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.warning(
+                "ML links send failed for user %s: %s: %s",
+                user_id, type(e).__name__, e)
+            failed.append((user_id, "send_message", e))
+            lines = []
+    if failed:
+        detail = "\n".join(
+            f"• {name} ({cid}): {type(e).__name__}: {e}"
+            for cid, name, e in failed)
+        try:
+            await client.send_message(
+                OWNER_ID,
+                "⚠️ ML channel links failed for user "
+                f"<code>{user_id}</code>\n\n{detail}\n\n"
+                "Bot ni aa channels lo admin (invite permission) "
+                "chesi, user ki links malli pampandi.",
+                parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.warning(
+                "ML links owner notify failed: %s: %s",
+                type(e).__name__, e)
+        if not lines:
+            try:
+                await client.send_message(
+                    user_id,
+                    "⚠️ Premium activate ayyindi, kani channel links "
+                    "ippudu pampaledhu.\n\n"
+                    f"Admin @{OWNER_TAG} ni message cheyyandi, "
+                    "links pampistadu.")
+            except Exception:
+                pass
+    return len(lines)
 
 
 async def activate_payment(client, payment, utr=None, source="famgateway"):
@@ -278,6 +388,17 @@ async def activate_payment(client, payment, utr=None, source="famgateway"):
         return False
     await db_payment.finish_activation(claimed["_id"], valid_until)
     _cancel_poll(claimed["_id"])
+    # Payment window (same message) shows completion, buttons removed.
+    if claimed.get("pay_msg_id"):
+        done_caption = (
+            "✅ <b>Payment Completed!</b>\n\n"
+            "Your payment has been verified successfully.\n"
+            "🎉 Welcome to ML Files Premium"
+        )
+        await _edit_screen(
+            client, claimed.get("pay_chat_id") or claimed["user_id"],
+            _MsgRef(claimed["pay_msg_id"], photo=True),
+            None, done_caption, None)
     label = PREMIUM_PLANS.get(claimed["plan_key"], ("Premium",))[0]
     text = (
         "🎉 <b>PREMIUM ACTIVATED</b>\n\n"
@@ -307,6 +428,9 @@ async def check_and_activate(client, payment):
     if not verified:
         return "pending"
     status = str(verified.get("status", "")).lower()
+    logger.info("FamGateway verify %s status=%s amount=%s",
+                payment["fam_order_id"], status,
+                verified.get("amount", verified.get("payable_amount")))
     if status in ("success", "paid", "completed"):
         if str(verified.get("order_id", payment["fam_order_id"])) != str(
                 payment["fam_order_id"]):
@@ -346,7 +470,7 @@ async def _poll_order(client, pid):
     try:
         while True:
             payment = await db_payment.get_payment(pid)
-            if not payment or payment["status"] not in ("pending", "expired"):
+            if not payment or payment["status"] not in ("pending", "expired", "superseded"):
                 return
             result = await check_and_activate(client, payment)
             if result in ("activated", "mismatch"):
@@ -354,7 +478,7 @@ async def _poll_order(client, pid):
             now = datetime.now(timezone.utc)
             expires = _ensure_utc(payment.get("expires_at"))
             if expires and now > expires + timedelta(seconds=GRACE_SECONDS):
-                if await db_payment.mark_expired(pid):
+                if payment["status"] == "pending" and await db_payment.mark_expired(pid):
                     await _send_expiry_message(client, payment)
                 return
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
@@ -373,21 +497,30 @@ def start_polling(client, pid):
 
 
 async def _send_expiry_message(client, payment):
+    """Edit the payment window into the expiry screen (same message).
+
+    Falls back to a fresh message only if the stored payment message
+    cannot be edited. No screenshot/paid buttons anywhere.
+    """
     label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
     text = (
         "⌛ <b>Payment link expired</b>\n\n"
         f"Plan: <b>{label}</b> • ₹{payment['amount']}\n\n"
-        "Pay cheyyalante Resend Link tap cheyyandi. "
-        "Already pay chesi unte screenshot pampandi, admin check chestadu."
+        "Pay cheyyalante Resend Link tap cheyyandi.\n"
+        "Already pay chesi unte screenshot ikkade pampandi, "
+        "admin check chestadu."
     )
     markup = InlineKeyboardMarkup([
         [_button("↻ Resend Link", style="success",
                  callback_data=f"prem_resend_{payment['plan_key']}")],
-        [InlineKeyboardButton(
-            "📸 Screenshot Pampistha",
-            callback_data=f"prem_manual_{payment['_id']}")],
-        [_button("⇐ BACK ⇐", style="success", callback_data="prem_back")],
+        [_button("⇐ Change Plan", style="success",
+                 callback_data="prem_plans")],
     ])
+    chat_id = payment.get("pay_chat_id") or payment["user_id"]
+    if payment.get("pay_msg_id") and await _edit_screen(
+            client, chat_id, _MsgRef(payment["pay_msg_id"], photo=True),
+            None, text, markup):
+        return
     try:
         await client.send_message(
             payment["user_id"], text,
@@ -428,21 +561,23 @@ def _payment_markup(payment):
     if payment.get("checkout_url"):
         rows.append([_button("• PAY NOW •", style="success",
                              url=payment["checkout_url"])])
-    rows.append([InlineKeyboardButton(
-        "📸 Payment Ayyindi, Screenshot Pampistha",
-        callback_data=f"prem_manual_{payment['_id']}")])
     rows.append([
         InlineKeyboardButton("↻ Resend Link",
                              callback_data=f"prem_resend_{payment['plan_key']}"),
-        _button("⇐ BACK ⇐", style="success", callback_data="prem_back"),
+        _button("⇐ Change Plan", style="success",
+                callback_data="prem_plans"),
     ])
+    rows.append([InlineKeyboardButton(
+        "✕ Cancel", callback_data=f"prem_cancel_{payment['_id']}")])
     return InlineKeyboardMarkup(rows)
 
 
-async def _send_manual_screen(client, chat_id, payment):
+async def _send_manual_screen(client, chat_id, payment, message=None,
+                              notice=None):
     label = PREMIUM_PLANS.get(payment["plan_key"], ("Premium",))[0]
     caption = (
-        "💳 <b>UPI PAYMENT</b>\n\n"
+        (f"{notice}\n\n" if notice else "")
+        + "💳 <b>UPI PAYMENT</b>\n\n"
         f"Plan: <b>{label}</b>\n"
         f"Amount: <b>₹{payment['amount']}</b>\n\n"
         f"UPI ID: <code>{UPI_ID}</code>\n"
@@ -451,56 +586,78 @@ async def _send_manual_screen(client, chat_id, payment):
         f"Admin @{OWNER_TAG} check chesi premium activate chestadu."
     )
     markup = InlineKeyboardMarkup([
+        [_button("⇐ Change Plan", style="success",
+                 callback_data="prem_plans")],
         [InlineKeyboardButton(
-            "📸 Screenshot Pampistha",
-            callback_data=f"prem_manual_{payment['_id']}")],
-        [_button("⇐ BACK ⇐", style="success", callback_data="prem_back")],
+            "✕ Cancel", callback_data=f"prem_cancel_{payment['_id']}")],
     ])
-    try:
-        return await client.send_photo(
-            chat_id, QR_PIC, caption=caption,
-            reply_markup=markup, parse_mode=ParseMode.HTML)
-    except Exception:
-        return await client.send_message(
-            chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await _show_payment_window(client, chat_id, payment, QR_PIC,
+                               caption, markup, message=message)
 
 
-async def start_plan_payment(client, chat_id, user_id, plan_key):
+async def _show_payment_window(client, chat_id, payment, photo_url,
+                               caption, markup, message=None):
+    """Show payment window in the SAME message; fresh send only as
+    fallback when editing is impossible. Stores the window ids so
+    expiry/success can edit it later."""
+    if await _edit_screen(client, chat_id, message,
+                          photo_url, caption, markup):
+        await db_payment.update_payment(
+            payment["_id"], pay_chat_id=chat_id, pay_msg_id=message.id)
+        return message
+    sent = None
+    if photo_url:
+        try:
+            sent = await client.send_photo(
+                chat_id, photo_url, caption=caption,
+                reply_markup=markup, parse_mode=ParseMode.HTML)
+        except Exception:
+            sent = None
+    if sent is None:
+        sent = await client.send_message(
+            chat_id, caption, reply_markup=markup,
+            parse_mode=ParseMode.HTML)
+    if sent is not None:
+        await db_payment.update_payment(
+            payment["_id"], pay_chat_id=chat_id, pay_msg_id=sent.id)
+    return sent
+
+
+async def start_plan_payment(client, chat_id, user_id, plan_key,
+                             message=None):
+    """Plan tap -> payment window edited into the same message."""
     plan = PREMIUM_PLANS.get(plan_key)
     if not plan:
         return None
     label, days, amount, _ = plan
     payment = await db_payment.create_payment(
         user_id, plan_key, days, amount, expires_in=ORDER_TTL_SECONDS)
+    if message is not None:
+        payment = await db_payment.update_payment(
+            payment["_id"], pay_chat_id=chat_id,
+            pay_msg_id=message.id) or payment
     if not famgateway_ready():
-        await _send_manual_screen(client, chat_id, payment)
+        await _send_manual_screen(client, chat_id, payment, message=message)
         return payment
     order = await fam_create_order(amount, user_id)
     if not order:
-        await client.send_message(
-            chat_id,
-            "⚠️ Auto payment ippudu available ledhu. "
-            "Manual ga pay chesi screenshot pampandi.",
-        )
-        await _send_manual_screen(client, chat_id, payment)
+        await _send_manual_screen(
+            client, chat_id, payment, message=message,
+            notice="⚠️ Auto payment ippudu available ledhu.")
         return payment
     payment = await db_payment.attach_fam_order(
         payment["_id"], str(order["order_id"]),
         order.get("qr_url"), order.get("checkout_url"),
     ) or payment
-    caption = _payment_caption(payment)
-    markup = _payment_markup(payment)
-    sent = None
-    if payment.get("qr_url"):
-        try:
-            sent = await client.send_photo(
-                chat_id, payment["qr_url"], caption=caption,
-                reply_markup=markup, parse_mode=ParseMode.HTML)
-        except Exception:
-            sent = None
-    if sent is None:
-        await client.send_message(
-            chat_id, caption, reply_markup=markup, parse_mode=ParseMode.HTML)
+    # attach returns fresh doc; keep window ids if they were stored
+    if message is not None and not payment.get("pay_msg_id"):
+        payment = await db_payment.update_payment(
+            payment["_id"], pay_chat_id=chat_id,
+            pay_msg_id=message.id) or payment
+    await _show_payment_window(
+        client, chat_id, payment, payment.get("qr_url"),
+        _payment_caption(payment), _payment_markup(payment),
+        message=message)
     start_polling(client, payment["_id"])
     return payment
 
@@ -517,7 +674,18 @@ async def handle_callback(client, query):
 
     if data in ("premium", "prem_plans"):
         await query.answer()
-        await send_plan_screen(client, chat_id)
+        await send_plan_screen(client, chat_id, message=query.message)
+        return True
+
+    if data.startswith("prem_cancel_"):
+        pid = data[len("prem_cancel_"):]
+        payment = await db_payment.get_payment(pid)
+        await query.answer()
+        if payment and payment["user_id"] == user_id \
+                and payment["status"] == "pending":
+            await db_payment.update_payment(pid, status="cancelled")
+            _cancel_poll(pid)
+        await send_plan_screen(client, chat_id, message=query.message)
         return True
 
     if data == "prem_back":
@@ -531,7 +699,8 @@ async def handle_callback(client, query):
     if data.startswith("prem_plan_") or data.startswith("prem_resend_"):
         plan_key = data.rsplit("_", 1)[-1]
         await query.answer()
-        await start_plan_payment(client, chat_id, user_id, plan_key)
+        await start_plan_payment(client, chat_id, user_id, plan_key,
+                                 message=query.message)
         return True
 
     if data.startswith("prem_manual_"):
@@ -542,11 +711,14 @@ async def handle_callback(client, query):
             return True
         await db_payment.update_payment(pid, awaiting_screenshot=True)
         await query.answer()
-        await client.send_message(
-            chat_id,
+        # Legacy button on old messages only; edit same message.
+        await _edit_screen(
+            client, chat_id, query.message, None,
             "📸 Payment screenshot ikkade pampandi.\n\n"
             f"Admin @{OWNER_TAG} check chesi premium activate chestadu.",
-        )
+            InlineKeyboardMarkup([[_button(
+                "⇐ Change Plan", style="success",
+                callback_data="prem_plans")]]))
         return True
 
     if data.startswith("prem_approve_") or data.startswith("prem_reject_"):
@@ -598,7 +770,9 @@ async def screenshot_handler(client, message):
         await message.continue_propagation()
         return
     payment = await db_payment.get_active_payment(message.from_user.id)
-    if not payment or not payment.get("awaiting_screenshot"):
+    if not payment:
+        # No screenshot button anymore: a photo while a payment is
+        # pending is treated as the manual-fallback screenshot.
         # Not a payment screenshot: let normal handlers see it.
         await message.continue_propagation()
         return
@@ -643,6 +817,7 @@ async def webhook_handler(request):
     raw = await request.read()
     signature = request.headers.get("X-FamGateway-Signature", "")
     if not verify_webhook_signature(raw, signature):
+        logger.warning("FamGateway webhook invalid signature")
         return web.json_response({"error": "invalid signature"}, status=401)
     try:
         payload = json.loads(raw.decode("utf-8"))
@@ -651,7 +826,9 @@ async def webhook_handler(request):
     fam_order_id = str(payload.get("order_id") or "")
     if fam_order_id and _client is not None:
         payment = await db_payment.get_by_fam_order(fam_order_id)
-        if payment and payment["status"] in ("pending", "expired"):
+        logger.info("FamGateway webhook order=%s payment_status=%s",
+                    fam_order_id, payment["status"] if payment else "not_found")
+        if payment and payment["status"] in ("pending", "expired", "superseded"):
             # Authoritative verify + activation in background so the
             # webhook returns fast; duplicates are claim-safe.
             asyncio.create_task(check_and_activate(_client, payment))

@@ -28,7 +28,9 @@ database = dbclient[DB_NAME]
 payments = database["premium-payments"]
 
 ACTIVE_STATUSES = ("pending",)
-CLAIMABLE_STATUSES = ("pending", "expired")
+# Superseded orders can still be paid at FamGateway (old QR);
+# a verified paid superseded order must still activate once.
+CLAIMABLE_STATUSES = ("pending", "expired", "superseded")
 
 _indexes_ready = False
 
@@ -104,6 +106,9 @@ async def create_payment(user_id, plan_key, days, amount, expires_in=300):
         "checkout_url": None,
         "awaiting_screenshot": False,
         "screenshot_msg_id": None,
+        # Payment window message (same-message edit target).
+        "pay_chat_id": None,
+        "pay_msg_id": None,
         "source": None,
         "created_at": now,
         "expires_at": now + timedelta(seconds=expires_in),
@@ -230,9 +235,15 @@ async def recoverable_payments(grace_seconds=120):
     late gateway detection is not missed.
     """
     cutoff = _now() - timedelta(seconds=grace_seconds)
+    # Superseded orders may have been paid via the old QR before this
+    # fix deployed; recheck those from the last day once on startup.
+    old_cutoff = _now() - timedelta(days=1)
     cursor = payments.find({
-        "status": {"$in": ["pending", "expired"]},
         "fam_order_id": {"$type": "string"},
-        "expires_at": {"$gte": cutoff},
+        "$or": [
+            {"status": {"$in": ["pending", "expired"]},
+             "expires_at": {"$gte": cutoff}},
+            {"status": "superseded", "expires_at": {"$gte": old_cutoff}},
+        ],
     })
     return [doc async for doc in cursor]

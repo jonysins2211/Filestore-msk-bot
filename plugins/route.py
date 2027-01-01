@@ -181,6 +181,14 @@ async def root_route_handler(request):
     return web.json_response("Codeflix FileStore")
 
 
+@routes.get("/famgateway/webhook", allow_head=True)
+async def famgateway_webhook_ping(request):
+    # FamGateway dashboard endpoint test pings with GET/HEAD. Reply ok
+    # only -- no secrets, no payment state, no activation. Real payment
+    # notifications arrive as signed POST below.
+    return web.json_response({"ok": True, "service": "famgateway-webhook"})
+
+
 @routes.post("/famgateway/webhook")
 async def famgateway_webhook(request):
     # Signature verify + automatic premium activation live in

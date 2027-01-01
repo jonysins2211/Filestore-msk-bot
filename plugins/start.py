@@ -404,6 +404,10 @@ async def add_premium_user_command(client, msg):
             ),
         )
 
+        # ML Files 3 channel links, same as payment activation.
+        from plugins.premium_payment import send_ml_channel_links
+        await send_ml_channel_links(client, user_id)
+
     except ValueError:
         await msg.reply_text("❌ Invalid input. Please ensure user ID and time value are numbers.")
     except Exception as e:
